@@ -1,0 +1,161 @@
+export type MapMode = 'terrain' | 'city';
+export type ColorStyle = 'material' | 'natural';
+
+export interface MapLayers {
+  elevation: boolean;
+  water: boolean;
+  greenery: boolean;
+  roads: boolean;
+  buildings: boolean;
+}
+
+export interface GeoBounds {
+  north: number;
+  south: number;
+  east: number;
+  west: number;
+}
+
+export interface FrameSize {
+  id: string;
+  labelSr: string;
+  labelEn: string;
+  outerWidthMm: number;
+  outerHeightMm: number;
+  innerWidthMm: number;
+  innerHeightMm: number;
+  borderMm: number;
+  depthMm: number;
+  priceRsd: number;
+}
+
+export interface WoodFinish {
+  id: string;
+  nameSr: string;
+  nameEn: string;
+  hex: string;
+  grainHex: string;
+  priceDeltaRsd: number;
+}
+
+export interface ReliefMaterial {
+  id: string;
+  nameSr: string;
+  nameEn: string;
+  process: '3d-print' | 'cnc';
+  hex: string;
+  waterHex: string;
+  roadHex: string;
+  parkHex: string;
+  roughness: number;
+  priceDeltaRsd: number;
+}
+
+export interface FabricationSettings {
+  mode: MapMode;
+  frameSizeId: string;
+  woodFinishId: string;
+  reliefMaterialId: string;
+  baseThicknessMm: number;
+  maxReliefHeightMm: number;
+  exaggeration: number;
+  smoothing: number;
+  resolution: number;
+  contourLayers: number;
+  buildingScale: number;
+  plaqueTitle: string;
+  plaqueSubtitle: string;
+  layers: MapLayers;
+  colorStyle: ColorStyle;
+  waterCutout: boolean;
+}
+
+export interface TerrainGrid {
+  width: number;
+  height: number;
+  elevations: Float32Array;
+  minElevation: number;
+  maxElevation: number;
+  bounds: GeoBounds;
+  source: 'aws-terrarium' | 'procedural-fallback';
+}
+
+export interface NormalizedPoint {
+  x: number;
+  y: number;
+}
+
+export interface CityBuilding {
+  id: string;
+  polygon: NormalizedPoint[];
+  heightMeters: number;
+}
+
+export interface CityRoad {
+  id: string;
+  points: NormalizedPoint[];
+  tier: 'motorway' | 'primary' | 'secondary' | 'residential';
+}
+
+export interface CityPolygon {
+  id: string;
+  polygon: NormalizedPoint[];
+  holes?: NormalizedPoint[][];
+}
+
+export interface CityWaterway {
+  id: string;
+  points: NormalizedPoint[];
+  tier: 'river' | 'canal' | 'stream';
+}
+
+export interface CityData {
+  bounds: GeoBounds;
+  buildings: CityBuilding[];
+  roads: CityRoad[];
+  water: CityPolygon[];
+  waterLines?: CityWaterway[];
+  parks: CityPolygon[];
+  source: 'osm-overpass' | 'procedural-fallback';
+}
+
+/**
+ * Tier 1 open-shell, non-manifold preview layer encoded in normalized unit coordinates.
+ * Positions fit within [-0.5, +0.5] along the longest horizontal axis (no physical mm leaked).
+ */
+export interface Tier1PreviewLayer {
+  vertexCount: number;
+  positionsBase64: string;
+  colorsBase64?: string;
+}
+
+export interface Tier1PreviewResponse {
+  tier: 1;
+  openShell: true;
+  unitBounds: {
+    width: number;
+    height: number;
+    maxZ: number;
+  };
+  hasWaterCutout: boolean;
+  waterCutoutCells: number;
+  isFallback: boolean;
+  estimatedPriceRsd: number;
+  stats: {
+    previewTriangles: number;
+    gridWidth: number;
+    gridHeight: number;
+    sourceLabel: string;
+    buildingCount: number;
+    roadCount: number;
+    minElevM?: number;
+    maxElevM?: number;
+  };
+  layers: {
+    base: Tier1PreviewLayer;
+    water: Tier1PreviewLayer;
+    parks: Tier1PreviewLayer;
+    roads: Tier1PreviewLayer;
+    buildings: Tier1PreviewLayer;
+  };
+}
