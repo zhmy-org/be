@@ -1,0 +1,55 @@
+export type AuthStoreMode = 'memory' | 'prisma';
+
+export interface AppConfig {
+  port: number;
+  host: string;
+  corsOrigins: string[];
+  authStore: AuthStoreMode;
+  databaseUrl: string;
+  sessionCookieName: string;
+  sessionTtlHours: number;
+  cookieSecure: boolean;
+  seedAdminEmail: string;
+  seedAdminPassword: string;
+  seedOperatorEmail: string;
+  seedOperatorPassword: string;
+}
+
+function parseBool(value: string | undefined, fallback: boolean): boolean {
+  if (!value) return fallback;
+  return value.toLowerCase() === 'true' || value === '1';
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const databaseUrl = env.DATABASE_URL?.trim() ?? '';
+  const rawStore = env.AUTH_STORE?.trim().toLowerCase();
+  const authStore: AuthStoreMode =
+    rawStore === 'prisma'
+      ? 'prisma'
+      : rawStore === 'memory'
+        ? 'memory'
+        : databaseUrl.length > 0
+          ? 'prisma'
+          : 'memory';
+
+  const corsRaw = env.CORS_ORIGIN?.trim() || 'http://localhost:5173';
+  const corsOrigins = corsRaw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  return {
+    port: Number(env.PORT) || 4000,
+    host: env.HOST?.trim() || '127.0.0.1',
+    corsOrigins,
+    authStore,
+    databaseUrl,
+    sessionCookieName: env.SESSION_COOKIE_NAME?.trim() || 'zmi_session',
+    sessionTtlHours: Math.max(1, Number(env.SESSION_TTL_HOURS) || 168),
+    cookieSecure: parseBool(env.COOKIE_SECURE, false),
+    seedAdminEmail: env.SEED_ADMIN_EMAIL?.trim() ?? '',
+    seedAdminPassword: env.SEED_ADMIN_PASSWORD ?? '',
+    seedOperatorEmail: env.SEED_OPERATOR_EMAIL?.trim() ?? '',
+    seedOperatorPassword: env.SEED_OPERATOR_PASSWORD ?? '',
+  };
+}
