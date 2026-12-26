@@ -8,6 +8,12 @@ const USER_AGENT = 'zmi-radionica-be/0.1 (+https://github.com/zhmy-workshop)';
 const tileCache = new TtlCache<PNG>(60 * 60 * 1000, 256);
 const gridCache = new TtlCache<TerrainGrid>(15 * 60 * 1000, 64);
 
+export const MAX_ELEVATION_TILES = 16;
+
+function quantizeCoord(value: number, step = 0.005): string {
+  return (Math.round(value / step) * step).toFixed(3);
+}
+
 function lngToTileX(lng: number, zoom: number): number {
   return ((lng + 180) / 360) * Math.pow(2, zoom);
 }
@@ -20,22 +26,37 @@ function latToTileY(lat: number, zoom: number): number {
   );
 }
 
-function chooseOptimalZoom(bounds: GeoBounds, targetCols: number): number {
-  for (let z = 14; z >= 5; z--) {
-    const x0 = Math.floor(lngToTileX(bounds.west, z));
-    const x1 = Math.floor(lngToTileX(bounds.east, z));
-    const y0 = Math.floor(latToTileY(bounds.north, z));
-    const y1 = Math.floor(latToTileY(bounds.south, z));
-    const tilesX = x1 - x0 + 1;
-    const tilesY = y1 - y0 + 1;
-    if (tilesX * tilesY <= 12 && tilesX * TILE_SIZE >= targetCols * 0.7) {
+export function computeTileSpan(bounds: GeoBounds, zoom: number): {
+  minTileX: number;
+  maxTileX: number;
+  minTileY: number;
+  maxTileY: number;
+  tileCount: number;
+} {
+  const minTileX = Math.floor(lngToTileX(bounds.west, zoom));
+  const maxTileX = Math.floor(lngToTileX(bounds.east, zoom));
+  const minTileY = Math.floor(latToTileY(bounds.north, zoom));
+  const maxTileY = Math.floor(latToTileY(bounds.south, zoom));
+  const tileCount = (maxTileX - minTileX + 1) * (maxTileY - minTileY + 1);
+  return { minTileX, maxTileX, minTileY, maxTileY, tileCount };
+}
+
+/**
+ * Chooses the highest zoom that stays strictly within MAX_ELEVATION_TILES (16).
+ * Scans down to z=0 so wide bboxes can never explode back up to z=8 (SIG-035).
+ */
+export function chooseOptimalZoom(bounds: GeoBounds, targetCols: number): number {
+  for (let z = 14; z >= 0; z--) {
+    const { minTileX, maxTileX, tileCount } = computeTileSpan(bounds, z);
+    const tilesX = maxTileX - minTileX + 1;
+    if (tileCount <= 12 && tilesX * TILE_SIZE >= targetCols * 0.7) {
       return z;
     }
-    if (tilesX * tilesY <= 9) {
+    if (tileCount <= 9) {
       return z;
     }
   }
-  return 8;
+  return 0;
 }
 
 async function fetchTerrariumTile(z: number, x: number, y: number): Promise<PNG> {
@@ -189,16 +210,16 @@ export async function fetchTerrainGrid(
     return generateProceduralTerrain(bounds, cols, rows);
   }
 
-  const cacheKey = `${bounds.south.toFixed(4)},${bounds.west.toFixed(4)},${bounds.north.toFixed(4)},${bounds.east.toFixed(4)}|${cols}x${rows}`;
+  const cacheKey = `${quantizeCoord(bounds.south)},${quantizeCoord(bounds.west)},${quantizeCoord(bounds.north)},${quantizeCoord(bounds.east)}|${cols}x${rows}`;
   const cached = gridCache.get(cacheKey);
   if (cached) return cached;
 
   try {
     const zoom = chooseOptimalZoom(bounds, Math.max(cols, rows));
-    const minTileX = Math.floor(lngToTileX(bounds.west, zoom));
-    const maxTileX = Math.floor(lngToTileX(bounds.east, zoom));
-    const minTileY = Math.floor(latToTileY(bounds.north, zoom));
-    const maxTileY = Math.floor(latToTileY(bounds.south, zoom));
+    const { minTileX, maxTileX, minTileY, maxTileY, tileCount } = computeTileSpan(bounds, zoom);
+    if (tileCount > MAX_ELEVATION_TILES) {
+      return generateProceduralTerrain(bounds, cols, rows);
+    }
 
     const tilesWide = maxTileX - minTileX + 1;
     const tilesHigh = maxTileY - minTileY + 1;

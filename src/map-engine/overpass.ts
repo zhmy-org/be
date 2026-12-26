@@ -674,7 +674,8 @@ export async function fetchMapFeatures(
         };
   }
 
-  const cacheKey = `${qBounds.south.toFixed(4)},${qBounds.west.toFixed(4)},${qBounds.north.toFixed(4)},${qBounds.east.toFixed(4)}|b=${includeBuildings ? 1 : 0}|m=${includeMinorRoads ? 1 : 0}`;
+  const q = (v: number) => (Math.round(v / 0.0025) * 0.0025).toFixed(4);
+  const cacheKey = `${q(qBounds.south)},${q(qBounds.west)},${q(qBounds.north)},${q(qBounds.east)}|b=${includeBuildings ? 1 : 0}|m=${includeMinorRoads ? 1 : 0}`;
   const cached = cityCache.get(cacheKey);
   if (cached) return cached;
 

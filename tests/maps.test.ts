@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { MemoryAuthRepository } from '../src/auth/memoryRepository.js';
 import { hashPassword } from '../src/auth/password.js';
+import {
+  MAX_ELEVATION_TILES,
+  chooseOptimalZoom,
+  computeTileSpan,
+} from '../src/map-engine/elevation.js';
 import { MAX_PREVIEW_GRID } from '../src/map-engine/meshBuilder.js';
 import type { Tier1PreviewResponse } from '../src/map-engine/types.js';
 
@@ -47,25 +52,25 @@ function decodeFloat32Base64(b64: string): Float32Array {
   return new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
 }
 
-describe('Protected Map Preview (Tier 1) & Admin Export routes', () => {
+describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export routes', () => {
   async function setupAppWithUsers(previewRateLimitMax = 20) {
     const repo = new MemoryAuthRepository();
     await repo.createUser({
       email: 'customer@example.com',
       name: 'Customer',
-      passwordHash: hashPassword('CustPass123!'),
+      passwordHash: await hashPassword('CustPass123!'),
       role: 'CUSTOMER',
     });
     await repo.createUser({
       email: 'operator@example.com',
       name: 'Operator',
-      passwordHash: hashPassword('OpPass123!'),
+      passwordHash: await hashPassword('OpPass123!'),
       role: 'OPERATOR',
     });
     await repo.createUser({
       email: 'admin@example.com',
       name: 'Admin',
-      passwordHash: hashPassword('AdminPass123!'),
+      passwordHash: await hashPassword('AdminPass123!'),
       role: 'ADMIN',
     });
 
@@ -88,7 +93,15 @@ describe('Protected Map Preview (Tier 1) & Admin Export routes', () => {
     return { app, login };
   }
 
-  it('rejects unauthenticated preview requests with 401 and returns Tier 1 open-shell mesh for CUSTOMER', async () => {
+  it('caps elevation zoom so wide bboxes never explode back up to z=8 (SIG-035)', () => {
+    const wideBounds = { north: 55, south: 25, east: 40, west: 0 };
+    const zoom = chooseOptimalZoom(wideBounds, 120);
+    const span = computeTileSpan(wideBounds, zoom);
+    expect(zoom).toBeLessThan(5);
+    expect(span.tileCount).toBeLessThanOrEqual(MAX_ELEVATION_TILES);
+  });
+
+  it('rejects unauthenticated preview requests with 401, oversized bboxes with 400, and returns compressed Tier 1 open-shell mesh', async () => {
     const { app, login } = await setupAppWithUsers();
 
     const guestRes = await app.inject({
@@ -99,10 +112,34 @@ describe('Protected Map Preview (Tier 1) & Admin Export routes', () => {
     expect(guestRes.statusCode).toBe(401);
 
     const customerCookie = await login('customer@example.com', 'CustPass123!');
-    const res = await app.inject({
+
+    // Whole-world bbox rejected with 400 (SIG-035)
+    const oversizedRes = await app.inject({
       method: 'POST',
       url: '/api/v1/maps/preview',
       headers: { cookie: customerCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        bounds: { north: 85, south: -85, east: 180, west: -180 },
+      },
+    });
+    expect(oversizedRes.statusCode).toBe(400);
+
+    // Valid request with gzip compression (SIG-037)
+    const gzipRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie: customerCookie, 'accept-encoding': 'gzip' },
+      payload: SAMPLE_MAP_PAYLOAD,
+    });
+    expect(gzipRes.statusCode).toBe(200);
+    expect(gzipRes.headers['content-encoding']).toBe('gzip');
+
+    // Uncompressed request to verify Tier 1 open-shell geometry invariants
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie: customerCookie, 'accept-encoding': 'identity' },
       payload: SAMPLE_MAP_PAYLOAD,
     });
     expect(res.statusCode).toBe(200);
@@ -128,10 +165,28 @@ describe('Protected Map Preview (Tier 1) & Admin Export routes', () => {
       if (absY > maxAbsXY) maxAbsXY = absY;
       if (z < minZ) minZ = z;
     }
-    // Normalized unit coordinates inside [-0.5, +0.5] (NOT mm like 180/270)
     expect(maxAbsXY).toBeLessThanOrEqual(0.501);
-    // Open-shell guarantee: zero bottom-cap vertices at Z=0
     expect(minZ).toBeGreaterThan(0);
+
+    await app.close();
+  });
+
+  it('proxies place search via GET /api/v1/maps/search with caching (SIG-030)', async () => {
+    const app = await buildApp({
+      authRepo: new MemoryAuthRepository(),
+      offlineMapFallback: true,
+    });
+
+    const bad = await app.inject({ method: 'GET', url: '/api/v1/maps/search?q=a' });
+    expect(bad.statusCode).toBe(400);
+
+    const first = await app.inject({ method: 'GET', url: '/api/v1/maps/search?q=Belgrade' });
+    expect(first.statusCode).toBe(200);
+    expect((first.json() as { results: unknown[]; cached: boolean }).results.length).toBeGreaterThan(0);
+
+    const second = await app.inject({ method: 'GET', url: '/api/v1/maps/search?q=belgrade' });
+    expect(second.statusCode).toBe(200);
+    expect((second.json() as { cached: boolean }).cached).toBe(true);
 
     await app.close();
   });
@@ -228,9 +283,7 @@ describe('Protected Map Preview (Tier 1) & Admin Export routes', () => {
     });
     expect(pngRes.statusCode).toBe(200);
     const pngBuf = pngRes.rawPayload;
-    // PNG signature
     expect(Array.from(pngBuf.subarray(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
-    // IHDR chunk: bit depth at byte 24 = 16, color type at byte 25 = 0 (grayscale)
     expect(pngBuf.subarray(12, 16).toString('ascii')).toBe('IHDR');
     expect(pngBuf[24]).toBe(16);
     expect(pngBuf[25]).toBe(0);

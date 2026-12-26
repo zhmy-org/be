@@ -7,31 +7,65 @@ const ARGON2_TAG_LENGTH = 32;
 
 const SCRYPT_KEY_LENGTH = 32;
 
+interface Argon2Params {
+  message: string | Buffer;
+  nonce: Buffer;
+  parallelism: number;
+  tagLength: number;
+  memory: number;
+  passes: number;
+}
+
 type CryptoWithArgon2 = typeof crypto & {
-  argon2Sync?: (
+  argon2?: (
     algorithm: 'argon2id' | 'argon2i' | 'argon2d',
-    params: {
-      message: string | Buffer;
-      nonce: Buffer;
-      parallelism: number;
-      tagLength: number;
-      memory: number;
-      passes: number;
-    }
-  ) => Buffer;
+    params: Argon2Params,
+    callback: (err: Error | null, derivedKey: Buffer) => void
+  ) => void;
+  argon2Sync?: (algorithm: 'argon2id' | 'argon2i' | 'argon2d', params: Argon2Params) => Buffer;
 };
 
 const cryptoApi = crypto as CryptoWithArgon2;
 
-function hasNativeArgon2(): boolean {
-  return typeof cryptoApi.argon2Sync === 'function';
+function hasNativeAsyncArgon2(): boolean {
+  return typeof cryptoApi.argon2 === 'function';
 }
 
-export function hashPassword(plainPassword: string): string {
+function deriveArgon2Async(params: Argon2Params): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    if (!cryptoApi.argon2) {
+      reject(new Error('Native async argon2 unavailable'));
+      return;
+    }
+    cryptoApi.argon2('argon2id', params, (err, key) => {
+      if (err) reject(err);
+      else resolve(key);
+    });
+  });
+}
+
+function deriveScryptAsync(
+  plainPassword: string,
+  salt: Buffer,
+  keyLength: number
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(plainPassword, salt, keyLength, (err, key) => {
+      if (err) reject(err);
+      else resolve(key);
+    });
+  });
+}
+
+/**
+ * Hashes a password asynchronously off the main Node.js event loop.
+ * Uses Argon2id on Node 24.7+ (or async scrypt on older Node 22 runtimes).
+ */
+export async function hashPassword(plainPassword: string): Promise<string> {
   const salt = crypto.randomBytes(16);
 
-  if (hasNativeArgon2() && cryptoApi.argon2Sync) {
-    const derived = cryptoApi.argon2Sync('argon2id', {
+  if (hasNativeAsyncArgon2()) {
+    const derived = await deriveArgon2Async({
       message: plainPassword,
       nonce: salt,
       parallelism: ARGON2_PARALLELISM,
@@ -44,14 +78,19 @@ export function hashPassword(plainPassword: string): string {
     return `$argon2id$v=19$m=${ARGON2_MEMORY_KIB},t=${ARGON2_PASSES},p=${ARGON2_PARALLELISM}$${saltB64}$${hashB64}`;
   }
 
-  // Fallback for Node 22 runtimes lacking native crypto.argon2Sync
-  const derived = crypto.scryptSync(plainPassword, salt, SCRYPT_KEY_LENGTH);
+  const derived = await deriveScryptAsync(plainPassword, salt, SCRYPT_KEY_LENGTH);
   return `$scrypt$n=16384,r=8,p=1$${salt.toString('base64url')}$${derived.toString('base64url')}`;
 }
 
-export function verifyPassword(plainPassword: string, encodedHash: string): boolean {
+/**
+ * Verifies a password asynchronously off the main Node.js event loop.
+ */
+export async function verifyPassword(
+  plainPassword: string,
+  encodedHash: string
+): Promise<boolean> {
   if (encodedHash.startsWith('$argon2id$')) {
-    if (!hasNativeArgon2() || !cryptoApi.argon2Sync) {
+    if (!hasNativeAsyncArgon2()) {
       return false;
     }
     const parts = encodedHash.split('$');
@@ -71,7 +110,7 @@ export function verifyPassword(plainPassword: string, encodedHash: string): bool
 
     const salt = Buffer.from(saltB64, 'base64');
     const expected = Buffer.from(expectedB64, 'base64');
-    const actual = cryptoApi.argon2Sync('argon2id', {
+    const actual = await deriveArgon2Async({
       message: plainPassword,
       nonce: salt,
       parallelism,
@@ -88,12 +127,25 @@ export function verifyPassword(plainPassword: string, encodedHash: string): bool
     if (parts.length !== 5) return false;
     const salt = Buffer.from(parts[3], 'base64url');
     const expected = Buffer.from(parts[4], 'base64url');
-    const actual = crypto.scryptSync(plainPassword, salt, expected.length);
+    const actual = await deriveScryptAsync(plainPassword, salt, expected.length);
     if (actual.length !== expected.length) return false;
     return crypto.timingSafeEqual(actual, expected);
   }
 
   return false;
+}
+
+let cachedDummyHashPromise: Promise<string> | null = null;
+
+/**
+ * Returns a valid dummy hash generated once at runtime so login runs the same
+ * KDF work whether or not an email exists (prevents timing email enumeration).
+ */
+export function getDummyPasswordHash(): Promise<string> {
+  if (!cachedDummyHashPromise) {
+    cachedDummyHashPromise = hashPassword(crypto.randomBytes(24).toString('hex'));
+  }
+  return cachedDummyHashPromise;
 }
 
 export function generateSessionToken(): string {
