@@ -1159,4 +1159,35 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
 
     await app.close();
   });
+
+  it('validates mapProvider and accepts both overpass and overture options', async () => {
+    const { app, login } = await setupAppWithUsers();
+    const cookie = await login('customer@example.com', 'CustPass123!');
+
+    const invalidRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, mapProvider: 'invalid-provider' },
+    });
+    expect(invalidRes.statusCode).toBe(400);
+
+    const overpassRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, mapProvider: 'overpass' },
+    });
+    expect(overpassRes.statusCode).toBe(200);
+
+    const overtureRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, mapProvider: 'overture' },
+    });
+    expect(overtureRes.statusCode).toBe(200);
+
+    await app.close();
+  });
 });

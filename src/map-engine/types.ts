@@ -1,4 +1,5 @@
 export type MapMode = 'terrain' | 'city';
+export type MapProvider = 'overpass' | 'overture';
 export type ColorStyle = 'material' | 'natural';
 export type MarkerIconId = 'pin' | 'home' | 'heart' | 'star' | 'flag' | 'anchor';
 export type MarkerMount = 'socket' | 'raised';
@@ -95,6 +96,7 @@ export interface FabricationSettings {
   customPlatesX?: number;
   customPlatesY?: number;
   markerMount?: MarkerMount;
+  mapProvider?: MapProvider;
 }
 
 export interface TerrainGrid {
@@ -146,7 +148,7 @@ export interface CityData {
   water: CityPolygon[];
   waterLines?: CityWaterway[];
   parks: CityPolygon[];
-  source: 'osm-overpass' | 'procedural-fallback';
+  source: 'osm-overpass' | 'overture-pmtiles' | 'procedural-fallback';
 }
 
 /**

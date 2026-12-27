@@ -1963,7 +1963,13 @@ export function buildTier1Preview(
     sourceParts.push(terrainGrid.source === 'aws-terrarium' ? 'DEM' : 'Demo DEM');
   }
   if (cityData && (settings.layers.water || settings.layers.greenery || settings.layers.roads || settings.layers.buildings)) {
-    sourceParts.push(cityData.source === 'osm-overpass' ? 'OSM' : 'Demo OSM');
+    sourceParts.push(
+      cityData.source === 'overture-pmtiles'
+        ? 'Overture'
+        : cityData.source === 'osm-overpass'
+          ? 'OSM'
+          : 'Demo OSM'
+    );
   }
 
   return {

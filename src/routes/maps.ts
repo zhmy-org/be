@@ -18,6 +18,7 @@ import {
   buildUnifiedMapMeshes,
 } from '../map-engine/meshBuilder.js';
 import { fetchMapFeatures } from '../map-engine/overpass.js';
+import { fetchOvertureMapFeatures } from '../map-engine/overtureProvider.js';
 import { analyzePrintability } from '../map-engine/printabilityCheck.js';
 import { buildWorkshopJobSpec, slugifyFilename } from '../map-engine/specExporter.js';
 import { buildBinaryStl } from '../map-engine/stlExporter.js';
@@ -113,6 +114,7 @@ const mapRequestSchema = z.object({
   customPlatesX: z.number().int().min(1).max(8).optional(),
   customPlatesY: z.number().int().min(1).max(8).optional(),
   markerMount: z.enum(['socket', 'raised']).default('socket'),
+  mapProvider: z.enum(['overpass', 'overture']).default('overpass'),
 });
 
 const exportRequestSchema = mapRequestSchema.extend({
@@ -146,6 +148,7 @@ function buildPreviewCacheKey(
     settings.customPlatesX ?? '',
     settings.customPlatesY ?? '',
     settings.markerMount ?? 'socket',
+    settings.mapProvider ?? 'overpass',
     settings.woodFinishId,
     settings.reliefMaterialId,
     settings.baseThicknessMm,
@@ -193,11 +196,17 @@ async function fetchMapInputs(
         })
       : Promise.resolve(null),
     needsOsm
-      ? fetchMapFeatures(bounds, {
-          includeBuildings,
-          includeMinorRoads,
-          offlineFallbackOnly,
-        })
+      ? settings.mapProvider === 'overture'
+        ? fetchOvertureMapFeatures(bounds, {
+            includeBuildings,
+            includeMinorRoads,
+            offlineFallbackOnly,
+          })
+        : fetchMapFeatures(bounds, {
+            includeBuildings,
+            includeMinorRoads,
+            offlineFallbackOnly,
+          })
       : Promise.resolve(null),
   ]);
 
@@ -352,6 +361,7 @@ export async function registerMapRoutes(
         customPlatesX: data.customPlatesX,
         customPlatesY: data.customPlatesY,
         markerMount: data.markerMount,
+        mapProvider: data.mapProvider,
       };
 
       const previewKey = buildPreviewCacheKey(data.bounds, settings, opts.offlineMapFallback);
@@ -425,6 +435,7 @@ export async function registerMapRoutes(
         customPlatesX: data.customPlatesX,
         customPlatesY: data.customPlatesY,
         markerMount: data.markerMount,
+        mapProvider: data.mapProvider,
       };
 
       const aspectRatio = frame.innerWidthMm / frame.innerHeightMm;
@@ -493,6 +504,7 @@ export async function registerMapRoutes(
         customPlatesX: data.customPlatesX,
         customPlatesY: data.customPlatesY,
         markerMount: data.markerMount,
+        mapProvider: data.mapProvider,
       };
 
       const slug = slugifyFilename(settings.plaqueTitle || 'zmi-map');

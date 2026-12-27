@@ -1,0 +1,475 @@
+import { gunzipSync } from 'node:zlib';
+import { VectorTile, classifyRings } from '@mapbox/vector-tile';
+import { PbfReader } from 'pbf';
+import { PMTiles } from 'pmtiles';
+import { TtlCache } from './cache.js';
+import { fetchMapFeatures } from './overpass.js';
+import type {
+  CityBuilding,
+  CityData,
+  CityPolygon,
+  CityRoad,
+  CityWaterway,
+  GeoBounds,
+  NormalizedPoint,
+} from './types.js';
+
+export const OVERTURE_RELEASE = '2026-12-16.0';
+const DEFAULT_BASE_URL = `https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/${OVERTURE_RELEASE}`;
+
+const MAX_BUILDINGS = 7500;
+const MAX_ROADS = 3500;
+const MAX_TILES_PER_THEME = 16;
+
+const overtureCache = new TtlCache<CityData>(30 * 60 * 1000, 32);
+const pmtilesClients = new Map<string, PMTiles>();
+
+function getPMTilesClient(theme: 'buildings' | 'transportation' | 'base'): PMTiles {
+  const baseUrl = (process.env.OVERTURE_PMTILES_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/$/, '');
+  const url = `${baseUrl}/${theme}.pmtiles`;
+  let client = pmtilesClients.get(url);
+  if (!client) {
+    client = new PMTiles(url);
+    pmtilesClients.set(url, client);
+  }
+  return client;
+}
+
+function lonToTileX(lon: number, zoom: number): number {
+  const n = Math.pow(2, zoom);
+  return Math.floor(((lon + 180) / 360) * n);
+}
+
+function latToTileY(lat: number, zoom: number): number {
+  const n = Math.pow(2, zoom);
+  const clamped = Math.max(-85.0511, Math.min(85.0511, lat));
+  const rad = (clamped * Math.PI) / 180;
+  return Math.floor(((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n);
+}
+
+function tileCoordToLonLat(
+  z: number,
+  x: number,
+  y: number,
+  px: number,
+  py: number,
+  extent: number
+): { lon: number; lat: number } {
+  const n = Math.pow(2, z);
+  const lon = ((x + px / extent) / n) * 360 - 180;
+  const mercN = Math.PI - (2 * Math.PI * (y + py / extent)) / n;
+  const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(mercN) - Math.exp(-mercN)));
+  return { lon, lat };
+}
+
+function chooseTileZoom(bounds: GeoBounds, maxZoom: number): number {
+  for (let z = maxZoom; z >= 10; z--) {
+    const x0 = lonToTileX(bounds.west, z);
+    const x1 = lonToTileX(bounds.east, z);
+    const y0 = latToTileY(bounds.north, z);
+    const y1 = latToTileY(bounds.south, z);
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) <= MAX_TILES_PER_THEME) {
+      return z;
+    }
+  }
+  return 10;
+}
+
+function getCoveringTiles(bounds: GeoBounds, zoom: number): Array<{ z: number; x: number; y: number }> {
+  const x0 = lonToTileX(bounds.west, zoom);
+  const x1 = lonToTileX(bounds.east, zoom);
+  const y0 = latToTileY(bounds.north, zoom);
+  const y1 = latToTileY(bounds.south, zoom);
+  const tiles: Array<{ z: number; x: number; y: number }> = [];
+  for (let x = x0; x <= x1; x++) {
+    for (let y = y0; y <= y1; y++) {
+      tiles.push({ z: zoom, x, y });
+    }
+  }
+  return tiles;
+}
+
+async function fetchDecodedTile(
+  client: PMTiles,
+  z: number,
+  x: number,
+  y: number
+): Promise<VectorTile | null> {
+  const res = await client.getZxy(z, x, y);
+  if (!res || !res.data || res.data.byteLength === 0) return null;
+  let buf = Buffer.from(res.data);
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+    buf = gunzipSync(buf);
+  }
+  return new VectorTile(new PbfReader(buf));
+}
+
+function toNormalized(lon: number, lat: number, bounds: GeoBounds): NormalizedPoint {
+  return {
+    x: (lon - bounds.west) / (bounds.east - bounds.west),
+    y: (bounds.north - lat) / (bounds.north - bounds.south),
+  };
+}
+
+function ringInBounds(pts: NormalizedPoint[]): boolean {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return maxX >= -0.02 && minX <= 1.02 && maxY >= -0.02 && minY <= 1.02;
+}
+
+function clampPoints(pts: NormalizedPoint[]): NormalizedPoint[] {
+  return pts.map((p) => ({
+    x: Math.max(0, Math.min(1, p.x)),
+    y: Math.max(0, Math.min(1, p.y)),
+  }));
+}
+
+function stripClosingPoint(pts: NormalizedPoint[]): NormalizedPoint[] {
+  if (pts.length >= 2) {
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    if (Math.hypot(first.x - last.x, first.y - last.y) < 1e-6) {
+      return pts.slice(0, -1);
+    }
+  }
+  return pts;
+}
+
+function parseRoadTier(cls: string): CityRoad['tier'] | null {
+  switch (cls) {
+    case 'motorway':
+    case 'trunk':
+      return 'motorway';
+    case 'primary':
+      return 'primary';
+    case 'secondary':
+    case 'tertiary':
+      return 'secondary';
+    case 'residential':
+    case 'unclassified':
+    case 'living_street':
+    case 'pedestrian':
+      return 'residential';
+    default:
+      return null;
+  }
+}
+
+const GREEN_CLASSES = new Set([
+  'park',
+  'dog_park',
+  'garden',
+  'grass',
+  'meadow',
+  'forest',
+  'wood',
+  'recreation_ground',
+  'pitch',
+  'playground',
+  'nature_reserve',
+]);
+
+const SKIP_WATER_CLASSES = new Set(['swimming_pool']);
+
+export interface OvertureFetchOptions {
+  includeBuildings: boolean;
+  includeMinorRoads?: boolean;
+  offlineFallbackOnly?: boolean;
+}
+
+export async function fetchOvertureMapFeatures(
+  bounds: GeoBounds,
+  options: OvertureFetchOptions
+): Promise<CityData> {
+  if (options.offlineFallbackOnly) {
+    return fetchMapFeatures(bounds, { ...options, offlineFallbackOnly: true });
+  }
+
+  const cacheKey = [
+    OVERTURE_RELEASE,
+    bounds.south.toFixed(4),
+    bounds.west.toFixed(4),
+    bounds.north.toFixed(4),
+    bounds.east.toFixed(4),
+    options.includeBuildings ? 1 : 0,
+    options.includeMinorRoads ? 1 : 0,
+  ].join('|');
+
+  const cached = overtureCache.get(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const detailZoom = chooseTileZoom(bounds, 14);
+    const baseZoom = chooseTileZoom(bounds, 13);
+    const detailTiles = getCoveringTiles(bounds, detailZoom);
+    const baseTiles = getCoveringTiles(bounds, baseZoom);
+
+    const buildingsClient = getPMTilesClient('buildings');
+    const transportClient = getPMTilesClient('transportation');
+    const baseClient = getPMTilesClient('base');
+
+    const [bldgTilesRes, transTilesRes, baseTilesRes] = await Promise.all([
+      options.includeBuildings
+        ? Promise.all(detailTiles.map((t) => fetchDecodedTile(buildingsClient, t.z, t.x, t.y).then((vt) => ({ t, vt }))))
+        : Promise.resolve([]),
+      Promise.all(detailTiles.map((t) => fetchDecodedTile(transportClient, t.z, t.x, t.y).then((vt) => ({ t, vt })))),
+      Promise.all(baseTiles.map((t) => fetchDecodedTile(baseClient, t.z, t.x, t.y).then((vt) => ({ t, vt })))),
+    ]);
+
+    const buildings: CityBuilding[] = [];
+    const seenBuildingIds = new Set<string>();
+    const roads: CityRoad[] = [];
+    const seenRoadIds = new Set<string>();
+    const bridges: CityPolygon[] = [];
+    const water: CityPolygon[] = [];
+    const waterLines: CityWaterway[] = [];
+    const parks: CityPolygon[] = [];
+
+    // 1. Buildings & building parts (z14 max)
+    for (const { t, vt } of bldgTilesRes) {
+      if (!vt) continue;
+      for (const layerName of ['building', 'building_part']) {
+        const lyr = vt.layers[layerName];
+        if (!lyr) continue;
+        for (let i = 0; i < lyr.length && buildings.length < MAX_BUILDINGS; i++) {
+          const f = lyr.feature(i);
+          if (f.type !== 3) continue;
+          const p = f.properties;
+          if (p.is_underground === true) continue;
+          const fid = typeof p.id === 'string' ? p.id : `${t.z}-${t.x}-${t.y}-${layerName}-${i}`;
+          // Skip parent shell if replaced by parts only? Keep all for max footprint fidelity
+          const dedupeKey = `${fid}-${t.x}-${t.y}`;
+          if (seenBuildingIds.has(dedupeKey)) continue;
+          seenBuildingIds.add(dedupeKey);
+
+          let heightMeters = 7.5;
+          if (typeof p.height === 'number' && Number.isFinite(p.height) && p.height > 0) {
+            heightMeters = Math.min(220, p.height);
+          } else if (typeof p.num_floors === 'number' && Number.isFinite(p.num_floors) && p.num_floors > 0) {
+            heightMeters = Math.min(220, p.num_floors * 3.2);
+          }
+
+          const polys = classifyRings(f.loadGeometry());
+          for (let pi = 0; pi < polys.length && buildings.length < MAX_BUILDINGS; pi++) {
+            const rings = polys[pi];
+            if (rings.length === 0) continue;
+            const outer = stripClosingPoint(
+              rings[0].map((pt) => {
+                const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                return toNormalized(lon, lat, bounds);
+              })
+            );
+            if (outer.length < 3 || !ringInBounds(outer)) continue;
+            const holes = rings
+              .slice(1)
+              .map((hr) =>
+                stripClosingPoint(
+                  hr.map((pt) => {
+                    const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                    return toNormalized(lon, lat, bounds);
+                  })
+                )
+              )
+              .filter((hr) => hr.length >= 3);
+            buildings.push({
+              id: `ov-${fid}-${pi}`,
+              polygon: clampPoints(outer),
+              holes: holes.length > 0 ? holes.map(clampPoints) : undefined,
+              heightMeters,
+            });
+          }
+        }
+      }
+    }
+
+    // 2. Transportation segments (z14 max)
+    for (const { t, vt } of transTilesRes) {
+      if (!vt) continue;
+      const segLyr = vt.layers.segment;
+      if (!segLyr) continue;
+      for (let i = 0; i < segLyr.length && roads.length < MAX_ROADS; i++) {
+        const f = segLyr.feature(i);
+        if (f.type !== 2) continue;
+        const p = f.properties;
+        const subtype = typeof p.subtype === 'string' ? p.subtype : '';
+        const cls = typeof p.class === 'string' ? p.class : '';
+        const roadFlags = typeof p.road_flags === 'string' ? p.road_flags : '';
+        const railFlags = typeof p.rail_flags === 'string' ? p.rail_flags : '';
+        if (roadFlags.includes('is_tunnel') || roadFlags.includes('is_underground')) continue;
+        if (railFlags.includes('is_tunnel') || railFlags.includes('is_underground')) continue;
+
+        const isBridge = roadFlags.includes('is_bridge') || railFlags.includes('is_bridge');
+        let tier: CityRoad['tier'] | null = null;
+        if (subtype === 'road') {
+          tier = parseRoadTier(cls);
+          if (!tier && cls === 'service' && isBridge) tier = 'residential';
+          if (tier === 'residential' && !options.includeMinorRoads && !isBridge) continue;
+        } else if (subtype === 'rail' && isBridge) {
+          tier = 'secondary';
+        }
+        if (!tier) continue;
+
+        const fid = typeof p.id === 'string' ? p.id : `${t.z}-${t.x}-${t.y}-seg-${i}`;
+        const dedupeKey = `${fid}-${t.x}-${t.y}`;
+        if (seenRoadIds.has(dedupeKey)) continue;
+        seenRoadIds.add(dedupeKey);
+
+        const lines = f.loadGeometry();
+        for (let li = 0; li < lines.length && roads.length < MAX_ROADS; li++) {
+          const pts = lines[li].map((pt) => {
+            const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+            return toNormalized(lon, lat, bounds);
+          });
+          if (pts.length < 2 || !ringInBounds(pts)) continue;
+          roads.push({
+            id: `ov-r-${fid}-${li}`,
+            points: clampPoints(pts),
+            tier,
+            isBridge,
+          });
+        }
+      }
+    }
+
+    // 3. Base layer: water, parks/land_use, bridge decks (z13 max)
+    for (const { t, vt } of baseTilesRes) {
+      if (!vt) continue;
+
+      const waterLyr = vt.layers.water;
+      if (waterLyr) {
+        for (let i = 0; i < waterLyr.length; i++) {
+          const f = waterLyr.feature(i);
+          const p = f.properties;
+          const cls = typeof p.class === 'string' ? p.class : '';
+          const subtype = typeof p.subtype === 'string' ? p.subtype : '';
+          if (SKIP_WATER_CLASSES.has(cls)) continue;
+
+          if (f.type === 3) {
+            const polys = classifyRings(f.loadGeometry());
+            for (let pi = 0; pi < polys.length; pi++) {
+              const rings = polys[pi];
+              if (rings.length === 0) continue;
+              const outer = stripClosingPoint(
+                rings[0].map((pt) => {
+                  const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                  return toNormalized(lon, lat, bounds);
+                })
+              );
+              if (outer.length < 3 || !ringInBounds(outer)) continue;
+              const holes = rings
+                .slice(1)
+                .map((hr) =>
+                  stripClosingPoint(
+                    hr.map((pt) => {
+                      const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                      return toNormalized(lon, lat, bounds);
+                    })
+                  )
+                )
+                .filter((hr) => hr.length >= 3);
+              water.push({
+                id: `ov-w-${t.x}-${t.y}-${i}-${pi}`,
+                polygon: clampPoints(outer),
+                holes: holes.length > 0 ? holes.map(clampPoints) : undefined,
+              });
+            }
+          } else if (f.type === 2) {
+            const wlTier: CityWaterway['tier'] =
+              subtype === 'river' || cls === 'river'
+                ? 'river'
+                : subtype === 'canal' || cls === 'canal' || cls === 'drain'
+                  ? 'canal'
+                  : 'stream';
+            const lines = f.loadGeometry();
+            for (let li = 0; li < lines.length; li++) {
+              const pts = lines[li].map((pt) => {
+                const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                return toNormalized(lon, lat, bounds);
+              });
+              if (pts.length < 2 || !ringInBounds(pts)) continue;
+              waterLines.push({
+                id: `ov-wl-${t.x}-${t.y}-${i}-${li}`,
+                points: clampPoints(pts),
+                tier: wlTier,
+              });
+            }
+          }
+        }
+      }
+
+      const landUseLyr = vt.layers.land_use;
+      if (landUseLyr) {
+        for (let i = 0; i < landUseLyr.length; i++) {
+          const f = landUseLyr.feature(i);
+          if (f.type !== 3) continue;
+          const p = f.properties;
+          const subtype = typeof p.subtype === 'string' ? p.subtype : '';
+          const cls = typeof p.class === 'string' ? p.class : '';
+          if (subtype !== 'park' && !GREEN_CLASSES.has(cls)) continue;
+          const polys = classifyRings(f.loadGeometry());
+          for (let pi = 0; pi < polys.length; pi++) {
+            const rings = polys[pi];
+            if (rings.length === 0) continue;
+            const outer = stripClosingPoint(
+              rings[0].map((pt) => {
+                const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                return toNormalized(lon, lat, bounds);
+              })
+            );
+            if (outer.length < 3 || !ringInBounds(outer)) continue;
+            parks.push({
+              id: `ov-p-${t.x}-${t.y}-${i}-${pi}`,
+              polygon: clampPoints(outer),
+            });
+          }
+        }
+      }
+
+      const infraLyr = vt.layers.infrastructure;
+      if (infraLyr) {
+        for (let i = 0; i < infraLyr.length; i++) {
+          const f = infraLyr.feature(i);
+          if (f.type !== 3) continue;
+          const cls = typeof f.properties.class === 'string' ? f.properties.class : '';
+          if (cls !== 'bridge') continue;
+          const polys = classifyRings(f.loadGeometry());
+          for (let pi = 0; pi < polys.length; pi++) {
+            const rings = polys[pi];
+            if (rings.length === 0) continue;
+            const outer = stripClosingPoint(
+              rings[0].map((pt) => {
+                const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                return toNormalized(lon, lat, bounds);
+              })
+            );
+            if (outer.length < 3 || !ringInBounds(outer)) continue;
+            bridges.push({
+              id: `ov-br-${t.x}-${t.y}-${i}-${pi}`,
+              polygon: clampPoints(outer),
+            });
+          }
+        }
+      }
+    }
+
+    const result: CityData = {
+      bounds,
+      buildings,
+      roads,
+      bridges: bridges.length > 0 ? bridges : undefined,
+      water,
+      waterLines: waterLines.length > 0 ? waterLines : undefined,
+      parks,
+      source: 'overture-pmtiles',
+    };
+    overtureCache.set(cacheKey, result);
+    return result;
+  } catch {
+    return fetchMapFeatures(bounds, options);
+  }
+}
