@@ -366,7 +366,8 @@ function buildUnifiedInternal(
   frame: FrameSize,
   settings: FabricationSettings,
   openShell: boolean,
-  bounds?: GeoBounds
+  bounds?: GeoBounds,
+  multiPartMode = false
 ): UnifiedBuildResult {
   const widthMm = frame.innerWidthMm;
   const heightMm = frame.innerHeightMm;
@@ -1411,8 +1412,13 @@ function buildUnifiedInternal(
     for (const p of cityData.parks) {
       if (isCentroidInWater(p.polygon)) continue;
       if (isPolygonNearSocket(p.polygon)) continue;
-      const zBottom = openShell ? baseMm - 0.1 : 0;
-      const depth = openShell ? 0.45 : baseMm + 0.35;
+      const zBottom = openShell
+        ? baseMm - 0.1
+        : multiPartMode
+          ? Math.max(0.3, baseMm - 0.5)
+          : 0;
+      const depth =
+        openShell || multiPartMode ? Math.max(0.35, baseMm + 0.35 - zBottom) : baseMm + 0.35;
       const g = createPolygonPrism(p.polygon, widthMm, heightMm, zBottom, depth);
       if (g) parkParts.push(g);
     }
@@ -1430,7 +1436,11 @@ function buildUnifiedInternal(
         if (z < minZ) minZ = z;
         if (z > maxZ) maxZ = z;
       }
-      const zBottom = openShell ? Math.max(0.05, minZ - 0.5) : 0;
+      const zBottom = openShell
+        ? Math.max(0.05, minZ - 0.5)
+        : multiPartMode
+          ? Math.max(0.3, minZ - 0.5)
+          : 0;
       const topZ = (hasElevation ? maxZ * 0.15 + minZ * 0.85 : baseMm) + 0.72;
       const g = createPolygonPrism(
         w.polygon,
@@ -1442,7 +1452,11 @@ function buildUnifiedInternal(
       );
       if (g) waterParts.push(g);
     }
-    const waterLineBotZ = openShell ? undefined : () => 0;
+    const waterLineBotZ = openShell
+      ? undefined
+      : multiPartMode
+        ? (nx: number, ny: number) => Math.max(0.3, sampleZ(nx, ny) - 0.5)
+        : () => 0;
     for (const wl of cityData.waterLines ?? []) {
       const wlW = wl.tier === 'river' ? 3.2 : wl.tier === 'canal' ? 2.2 : 1.4;
       const g = createSlopedRoadRibbon(
@@ -1463,7 +1477,11 @@ function buildUnifiedInternal(
 
   const roadParts: THREE.BufferGeometry[] = [];
   if (settings.layers.roads && cityData) {
-    const groundBotZ = openShell ? undefined : () => 0;
+    const groundBotZ = openShell
+      ? undefined
+      : multiPartMode
+        ? (nx: number, ny: number) => Math.max(0.3, sampleZ(nx, ny) - 0.5)
+        : () => 0;
     const bridgeSampleBotZ = openShell
       ? undefined
       : !hasCutout
@@ -1598,7 +1616,12 @@ function buildUnifiedInternal(
         if (z < minZ) minZ = z;
         if (z > maxZ) maxZ = z;
       }
-      const zBottom = !openShell && !hasCutout ? 0 : Math.max(0.25, minZ - 0.3);
+      const zBottom =
+        !openShell && !hasCutout
+          ? multiPartMode
+            ? Math.max(0.3, minZ - 0.5)
+            : 0
+          : Math.max(0.25, minZ - 0.3);
       const topZ = maxZ + 1.55;
       const g = createPolygonPrism(
         br.polygon,
@@ -1638,7 +1661,11 @@ function buildUnifiedInternal(
         settings.maxReliefHeightMm * 1.15,
         Math.max(2.0, b.heightMeters * scaleFactor)
       );
-      const zBottom = openShell ? Math.max(0.05, minZ - 0.6) : 0;
+      const zBottom = openShell
+        ? Math.max(0.05, minZ - 0.6)
+        : multiPartMode
+          ? Math.max(0.3, minZ - 0.5)
+          : 0;
       const topZ = maxZ + hMm;
       const g = createPolygonPrism(
         b.polygon,
@@ -1685,7 +1712,11 @@ function buildUnifiedInternal(
         if (pts.length < 3) continue;
 
         const surfaceZ = sampleZ(nx, ny);
-        const zBottom = openShell ? Math.max(0.25, surfaceZ - 0.6) : 0;
+        const zBottom = openShell
+          ? Math.max(0.25, surfaceZ - 0.6)
+          : multiPartMode
+            ? Math.max(0.3, surfaceZ - 0.5)
+            : 0;
         const topZ = surfaceZ + m.heightMm + 1.5;
         const shape = new THREE.Shape(pts);
         const extruded = new THREE.ExtrudeGeometry(shape, {
@@ -1808,9 +1839,10 @@ export function buildUnifiedMapMeshes(
   cityData: CityData | null,
   frame: FrameSize,
   settings: FabricationSettings,
-  bounds?: GeoBounds
+  bounds?: GeoBounds,
+  multiPartMode = false
 ): UnifiedBuildResult {
-  return buildUnifiedInternal(terrainGrid, cityData, frame, settings, false, bounds);
+  return buildUnifiedInternal(terrainGrid, cityData, frame, settings, false, bounds, multiPartMode);
 }
 
 /**

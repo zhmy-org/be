@@ -23,6 +23,7 @@ import { analyzePrintability } from '../map-engine/printabilityCheck.js';
 import { buildWorkshopJobSpec, slugifyFilename } from '../map-engine/specExporter.js';
 import { buildBinaryStl } from '../map-engine/stlExporter.js';
 import { buildUnifiedSvg } from '../map-engine/svgExporter.js';
+import { buildMultiPart3mf } from '../map-engine/threeMfExporter.js';
 import type {
   CityData,
   FabricationSettings,
@@ -92,7 +93,7 @@ const mapRequestSchema = z.object({
   frameSizeId: z.string().min(1).default('30x30'),
   woodFinishId: z.string().min(1).default('oak'),
   reliefMaterialId: z.string().min(1).default('pla-ivory'),
-  baseThicknessMm: z.number().finite().min(2).max(10).default(3.5),
+  baseThicknessMm: z.number().finite().min(1.2).max(10).default(1.8),
   maxReliefHeightMm: z.number().finite().min(4).max(30).default(14),
   exaggeration: z.number().finite().min(0.5).max(4).default(1.4),
   smoothing: z.number().int().min(0).max(4).default(1),
@@ -114,11 +115,11 @@ const mapRequestSchema = z.object({
   customPlatesX: z.number().int().min(1).max(8).optional(),
   customPlatesY: z.number().int().min(1).max(8).optional(),
   markerMount: z.enum(['socket', 'raised']).default('socket'),
-  mapProvider: z.enum(['overpass', 'overture']).default('overpass'),
+  mapProvider: z.enum(['overpass', 'overture']).default('overture'),
 });
 
 const exportRequestSchema = mapRequestSchema.extend({
-  format: z.enum(['stl', 'pins-stl', 'png', 'svg', 'json']),
+  format: z.enum(['3mf', 'stl', 'pins-stl', 'png', 'svg', 'json']),
 });
 
 const searchQuerySchema = z.object({
@@ -553,8 +554,33 @@ export async function registerMapRoutes(
         opts.offlineMapFallback
       );
 
-      const built = buildUnifiedMapMeshes(terrainGrid, cityData, frame, settings, data.bounds);
+      const built = buildUnifiedMapMeshes(
+        terrainGrid,
+        cityData,
+        frame,
+        settings,
+        data.bounds,
+        data.format === '3mf'
+      );
       try {
+        if (data.format === '3mf') {
+          const threeMfBuffer = buildMultiPart3mf(
+            [
+              { name: 'Base', geometry: built.baseGeometry },
+              { name: 'Water', geometry: built.waterGeometry },
+              { name: 'Parks', geometry: built.parksGeometry },
+              { name: 'Roads', geometry: built.roadsGeometry },
+              { name: 'Buildings', geometry: built.buildingsGeometry },
+              { name: 'Markers', geometry: built.markersGeometry },
+            ],
+            `zmi_radionica-${slug}`
+          );
+          return reply
+            .header('Content-Disposition', `attachment; filename="${slug}.3mf"`)
+            .type('model/3mf')
+            .send(threeMfBuffer);
+        }
+
         if (data.format === 'stl') {
           const stlBuffer = buildBinaryStl(
             built.allExportGeometries,

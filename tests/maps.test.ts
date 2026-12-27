@@ -1,3 +1,4 @@
+import { inflateRawSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { MemoryAuthRepository } from '../src/auth/memoryRepository.js';
@@ -1187,6 +1188,77 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       payload: { ...SAMPLE_MAP_PAYLOAD, mapProvider: 'overture' },
     });
     expect(overtureRes.statusCode).toBe(200);
+
+    await app.close();
+  });
+
+  it('exports valid multi-part Bambu Studio 3MF archive and supports thin 1.6-1.8mm bases', async () => {
+    const { app, login } = await setupAppWithUsers();
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+
+    const res3mf = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        baseThicknessMm: 1.6,
+        buildingScale: 1.0,
+        mapProvider: 'overpass',
+        format: '3mf',
+      },
+    });
+    expect(res3mf.statusCode).toBe(200);
+    expect(String(res3mf.headers['content-type'])).toContain('model/3mf');
+    const zip = res3mf.rawPayload;
+    expect(zip.readUInt32LE(0)).toBe(0x04034b50); // PK\x03\x04 local header
+
+    // Walk local ZIP entries and inflate to verify every part and XML structure
+    const entries = new Map<string, string>();
+    let offset = 0;
+    while (offset + 30 <= zip.length && zip.readUInt32LE(offset) === 0x04034b50) {
+      const compSize = zip.readUInt32LE(offset + 18);
+      const nameLen = zip.readUInt16LE(offset + 26);
+      const extraLen = zip.readUInt16LE(offset + 28);
+      const name = zip.subarray(offset + 30, offset + 30 + nameLen).toString('utf8');
+      const dataStart = offset + 30 + nameLen + extraLen;
+      const raw = inflateRawSync(zip.subarray(dataStart, dataStart + compSize));
+      entries.set(name, raw.toString('utf8'));
+      offset = dataStart + compSize;
+    }
+
+    expect(entries.has('[Content_Types].xml')).toBe(true);
+    expect(entries.has('_rels/.rels')).toBe(true);
+    const modelXml = entries.get('3D/3dmodel.model') ?? '';
+    expect(modelXml).toContain('unit="millimeter"');
+    expect(modelXml).toContain('name="Base"');
+    expect(modelXml).toContain('name="Roads"');
+    expect(modelXml).toContain('name="Buildings"');
+    expect(modelXml).toContain('<components>');
+
+    // Verify thin 1.8mm base single-color STL remains grounded & support-free
+    const printRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/printability',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        baseThicknessMm: 1.8,
+        buildingScale: 1.0,
+        mapProvider: 'overpass',
+      },
+    });
+    expect(printRes.statusCode).toBe(200);
+    const printBody = printRes.json() as {
+      printability: {
+        isSupportFreeNonBridge: boolean;
+        minZMm: number;
+        nonBridgeOverhangTriangles: number;
+      };
+    };
+    expect(printBody.printability.minZMm).toBe(0);
+    expect(printBody.printability.nonBridgeOverhangTriangles).toBe(0);
+    expect(printBody.printability.isSupportFreeNonBridge).toBe(true);
 
     await app.close();
   });
