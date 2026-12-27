@@ -34,7 +34,16 @@ const GREEN_LANDUSE = new Set([
 
 const GREEN_LEISURE = new Set(['park', 'garden', 'pitch', 'nature_reserve']);
 const GREEN_NATURAL = new Set(['wood', 'scrub', 'grassland']);
-const MAJOR_HIGHWAYS = new Set(['motorway', 'trunk', 'primary', 'secondary']);
+const MAJOR_HIGHWAYS = new Set([
+  'motorway',
+  'trunk',
+  'primary',
+  'secondary',
+  'motorway_link',
+  'trunk_link',
+  'primary_link',
+  'secondary_link',
+]);
 
 function isGreeneryTag(tags: Record<string, string>): boolean {
   return (
@@ -56,6 +65,11 @@ const ROAD_HIGHWAYS = new Set([
   'primary',
   'secondary',
   'tertiary',
+  'motorway_link',
+  'trunk_link',
+  'primary_link',
+  'secondary_link',
+  'tertiary_link',
   'residential',
   'living_street',
   'pedestrian',
@@ -90,6 +104,31 @@ function isWaterPolygonTag(tags: Record<string, string>): boolean {
     tags.landuse === 'basin' ||
     Boolean(tags.water)
   );
+}
+
+function isBuildingTag(tags: Record<string, string>): boolean {
+  return Boolean(
+    (tags.building && tags.building !== 'no') ||
+      (tags['building:part'] && tags['building:part'] !== 'no')
+  );
+}
+
+function isBridgePolygonTag(tags: Record<string, string>): boolean {
+  return tags.man_made === 'bridge';
+}
+
+function isRailBridgeTag(tags: Record<string, string>): boolean {
+  return Boolean(
+    (tags.railway === 'rail' ||
+      tags.railway === 'tram' ||
+      tags.railway === 'light_rail') &&
+      tags.bridge &&
+      tags.bridge !== 'no'
+  );
+}
+
+function isBridgeRoadTag(tags: Record<string, string>): boolean {
+  return Boolean(tags.bridge && tags.bridge !== 'no');
 }
 
 function pointsNear(a: NormalizedPoint, b: NormalizedPoint, eps = 1e-5): boolean {
@@ -332,8 +371,20 @@ function parseBuildingHeight(tags: Record<string, string>): number {
 
 function classifyRoad(highway: string): CityRoad['tier'] {
   if (highway === 'motorway' || highway === 'trunk') return 'motorway';
-  if (highway === 'primary') return 'primary';
-  if (highway === 'secondary' || highway === 'tertiary') return 'secondary';
+  if (
+    highway === 'primary' ||
+    highway === 'motorway_link' ||
+    highway === 'trunk_link'
+  ) {
+    return 'primary';
+  }
+  if (
+    highway === 'secondary' ||
+    highway === 'tertiary' ||
+    highway === 'primary_link'
+  ) {
+    return 'secondary';
+  }
   return 'residential';
 }
 
@@ -443,6 +494,7 @@ export function generateProceduralCity(bounds: GeoBounds): CityData {
     bounds,
     buildings,
     roads,
+    bridges: [],
     water,
     waterLines: [],
     parks,
@@ -491,6 +543,8 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
   const wayMap = new Map<number, OverpassElement>();
   const allWayNodes = new Map<number, number[]>();
   const waterRelations = new Map<number, OverpassElement>();
+  const buildingRelations = new Map<number, OverpassElement>();
+  const bridgeRelations = new Map<number, OverpassElement>();
 
   const fetchTile = async (tile: GeoBounds): Promise<void> => {
     const bbox = `${tile.west.toFixed(6)},${tile.south.toFixed(6)},${tile.east.toFixed(6)},${tile.north.toFixed(6)}`;
@@ -514,13 +568,14 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
         } else if (el.type === 'way' && el.nodes && el.nodes.length >= 2) {
           allWayNodes.set(el.id, el.nodes);
           if (el.tags) wayMap.set(el.id, el);
-        } else if (
-          el.type === 'relation' &&
-          el.members &&
-          el.tags &&
-          isWaterPolygonTag(el.tags)
-        ) {
-          waterRelations.set(el.id, el);
+        } else if (el.type === 'relation' && el.members && el.tags) {
+          if (isWaterPolygonTag(el.tags)) {
+            waterRelations.set(el.id, el);
+          } else if (isBuildingTag(el.tags)) {
+            buildingRelations.set(el.id, el);
+          } else if (isBridgePolygonTag(el.tags)) {
+            bridgeRelations.set(el.id, el);
+          }
         }
       }
     } catch {
@@ -536,6 +591,7 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
 
     const buildings: CityBuilding[] = [];
     const roads: CityRoad[] = [];
+    const bridges: CityPolygon[] = [];
     const water: CityPolygon[] = [];
     const waterLines: CityWaterway[] = [];
     const parks: CityPolygon[] = [];
@@ -550,7 +606,7 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
       if (rawPts.length < 2 || !isInsideOrOverlaps(rawPts)) continue;
 
       const tags = el.tags;
-      if (tags.building && rawPts.length >= 3 && buildings.length < 4500) {
+      if (isBuildingTag(tags) && rawPts.length >= 3 && buildings.length < 7500) {
         const clipped = clipPolygonToUnitSquare(rawPts);
         if (clipped.length >= 3) {
           buildings.push({
@@ -562,18 +618,37 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
       } else if (
         tags.highway &&
         ROAD_HIGHWAYS.has(tags.highway) &&
-        roads.length < 2200
+        roads.length < 3500
       ) {
         const segs = clipPolylineToUnitSquare(rawPts);
+        const isBridge = isBridgeRoadTag(tags) || undefined;
         segs.forEach((pts, idx) => {
-          if (roads.length < 2200) {
+          if (roads.length < 3500) {
             roads.push({
               id: `r-${el.id}-${idx}`,
               points: pts,
               tier: classifyRoad(tags.highway),
+              isBridge,
             });
           }
         });
+      } else if (isRailBridgeTag(tags) && roads.length < 3500) {
+        const segs = clipPolylineToUnitSquare(rawPts);
+        segs.forEach((pts, idx) => {
+          if (roads.length < 3500) {
+            roads.push({
+              id: `rb-${el.id}-${idx}`,
+              points: pts,
+              tier: 'secondary',
+              isBridge: true,
+            });
+          }
+        });
+      } else if (isBridgePolygonTag(tags) && rawPts.length >= 3 && bridges.length < 300) {
+        const clipped = clipPolygonToUnitSquare(rawPts);
+        if (clipped.length >= 3) {
+          bridges.push({ id: `br-${el.id}`, polygon: clipped });
+        }
       } else if (isWaterPolygonTag(tags) && rawPts.length >= 3 && water.length < 300) {
         const clipped = clipPolygonToUnitSquare(rawPts);
         if (clipped.length >= 3) {
@@ -603,12 +678,10 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
       }
     }
 
-    // Preserve OSM water multipolygon relations (wide rivers like Danube/Sava with island holes)
-    for (const rel of waterRelations.values()) {
-      if (water.length >= 300 || !rel.members) continue;
+    const extractOsmRelRings = (rel: OverpassElement) => {
       const outerSegs: NormalizedPoint[][] = [];
       const innerSegs: NormalizedPoint[][] = [];
-      for (const m of rel.members) {
+      for (const m of rel.members ?? []) {
         if (m.type !== 'way') continue;
         const nids = allWayNodes.get(m.ref);
         if (!nids || nids.length < 2) continue;
@@ -621,12 +694,50 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
         if (m.role === 'inner') innerSegs.push(seg);
         else if (m.role === 'outer' || m.role === '') outerSegs.push(seg);
       }
-      const outerRings = assembleMultipolygonRings(outerSegs);
-      const innerRings = assembleMultipolygonRings(innerSegs);
+      return {
+        outerRings: assembleMultipolygonRings(outerSegs),
+        innerRings: assembleMultipolygonRings(innerSegs),
+      };
+    };
+
+    // Preserve OSM water multipolygon relations (wide rivers like Danube/Sava with island holes)
+    for (const rel of waterRelations.values()) {
+      if (water.length >= 300 || !rel.members) continue;
+      const { outerRings, innerRings } = extractOsmRelRings(rel);
       outerRings.forEach((outer, idx) => {
         if (water.length < 300) {
           water.push({
             id: `wr-${rel.id}-${idx}`,
+            polygon: outer,
+            holes: innerRings.length > 0 ? innerRings : undefined,
+          });
+        }
+      });
+    }
+
+    for (const rel of buildingRelations.values()) {
+      if (buildings.length >= 7500 || !rel.members || !rel.tags) continue;
+      const { outerRings, innerRings } = extractOsmRelRings(rel);
+      const heightMeters = parseBuildingHeight(rel.tags);
+      outerRings.forEach((outer, idx) => {
+        if (buildings.length < 7500) {
+          buildings.push({
+            id: `br-rel-${rel.id}-${idx}`,
+            polygon: outer,
+            holes: innerRings.length > 0 ? innerRings : undefined,
+            heightMeters,
+          });
+        }
+      });
+    }
+
+    for (const rel of bridgeRelations.values()) {
+      if (bridges.length >= 300 || !rel.members) continue;
+      const { outerRings, innerRings } = extractOsmRelRings(rel);
+      outerRings.forEach((outer, idx) => {
+        if (bridges.length < 300) {
+          bridges.push({
+            id: `brg-${rel.id}-${idx}`,
             polygon: outer,
             holes: innerRings.length > 0 ? innerRings : undefined,
           });
@@ -639,6 +750,7 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
         bounds: qBounds,
         buildings,
         roads,
+        bridges,
         water,
         waterLines,
         parks,
@@ -649,6 +761,57 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
     return null;
   }
   return null;
+}
+
+export function buildOverpassQuery(
+  bbox: string,
+  includeBuildings: boolean,
+  includeMinorRoads: boolean
+): string {
+  const highwayRegex = includeMinorRoads
+    ? '^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link|residential|living_street|pedestrian|unclassified)$'
+    : '^(motorway|trunk|primary|secondary|motorway_link|trunk_link|primary_link|secondary_link)$';
+  const waySelectors = includeBuildings
+    ? `  way["building"](${bbox});
+  way["building:part"](${bbox});
+  way["highway"~"${highwayRegex}"](${bbox});
+  way["railway"~"^(rail|tram|light_rail)$"]["bridge"](${bbox});
+  way["man_made"="bridge"](${bbox});
+  way["natural"~"^(water|wood|scrub|grassland)$"](${bbox});
+  way["waterway"~"^(river|canal|stream|riverbank)$"](${bbox});
+  way["leisure"~"^(park|garden|pitch|nature_reserve)$"](${bbox});
+  way["landuse"~"^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|vineyard|reservoir|basin)$"](${bbox});`
+    : `  way["highway"~"${highwayRegex}"](${bbox});
+  way["railway"~"^(rail|tram|light_rail)$"]["bridge"](${bbox});
+  way["man_made"="bridge"](${bbox});
+  way["natural"~"^(water|wood|scrub|grassland)$"](${bbox});
+  way["waterway"~"^(river|canal|stream|riverbank)$"](${bbox});
+  way["leisure"~"^(park|nature_reserve)$"](${bbox});
+  way["landuse"~"^(grass|forest|meadow|recreation_ground|orchard|vineyard|reservoir|basin)$"](${bbox});`;
+
+  const relSelectors = includeBuildings
+    ? `  relation["natural"="water"](${bbox});
+  relation["waterway"="riverbank"](${bbox});
+  relation["landuse"~"^(reservoir|basin)$"](${bbox});
+  relation["building"](${bbox});
+  relation["building:part"](${bbox});
+  relation["man_made"="bridge"](${bbox});`
+    : `  relation["natural"="water"](${bbox});
+  relation["waterway"="riverbank"](${bbox});
+  relation["landuse"~"^(reservoir|basin)$"](${bbox});
+  relation["man_made"="bridge"](${bbox});`;
+
+  return `
+[out:json][timeout:14];
+(
+${waySelectors}
+);
+out tags geom;
+(
+${relSelectors}
+);
+out geom;
+`;
 }
 
 export async function fetchMapFeatures(
@@ -667,6 +830,7 @@ export async function fetchMapFeatures(
           bounds: qBounds,
           buildings: [],
           roads: [],
+          bridges: [],
           water: [],
           waterLines: [],
           parks: [],
@@ -674,42 +838,13 @@ export async function fetchMapFeatures(
         };
   }
 
-  const cacheKey = `${qBounds.south.toFixed(4)},${qBounds.west.toFixed(4)},${qBounds.north.toFixed(4)},${qBounds.east.toFixed(4)}|b=${includeBuildings ? 1 : 0}|m=${includeMinorRoads ? 1 : 0}`;
+  const q = (v: number) => (Math.round(v / 0.0025) * 0.0025).toFixed(4);
+  const cacheKey = `${q(qBounds.south)},${q(qBounds.west)},${q(qBounds.north)},${q(qBounds.east)}|b=${includeBuildings ? 1 : 0}|m=${includeMinorRoads ? 1 : 0}`;
   const cached = cityCache.get(cacheKey);
   if (cached) return cached;
 
   const bbox = `${qBounds.south.toFixed(6)},${qBounds.west.toFixed(6)},${qBounds.north.toFixed(6)},${qBounds.east.toFixed(6)}`;
-  const highwayRegex = includeMinorRoads
-    ? '^(motorway|trunk|primary|secondary|tertiary|residential|living_street|pedestrian|unclassified)$'
-    : '^(motorway|trunk|primary|secondary)$';
-  const query = includeBuildings
-    ? `
-[out:json][timeout:14];
-(
-  way["building"](${bbox});
-  way["highway"~"${highwayRegex}"](${bbox});
-  way["natural"~"^(water|wood|scrub|grassland)$"](${bbox});
-  relation["natural"="water"](${bbox});
-  way["waterway"~"^(river|canal|stream|riverbank)$"](${bbox});
-  relation["waterway"="riverbank"](${bbox});
-  way["leisure"~"^(park|garden|pitch|nature_reserve)$"](${bbox});
-  way["landuse"~"^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|vineyard|reservoir|basin)$"](${bbox});
-);
-out tags geom;
-`
-    : `
-[out:json][timeout:14];
-(
-  way["highway"~"${highwayRegex}"](${bbox});
-  way["natural"~"^(water|wood|scrub|grassland)$"](${bbox});
-  relation["natural"="water"](${bbox});
-  way["waterway"~"^(river|canal|stream|riverbank)$"](${bbox});
-  relation["waterway"="riverbank"](${bbox});
-  way["leisure"~"^(park|nature_reserve)$"](${bbox});
-  way["landuse"~"^(grass|forest|meadow|recreation_ground|orchard|vineyard|reservoir|basin)$"](${bbox});
-);
-out tags geom;
-`;
+  const query = buildOverpassQuery(bbox, includeBuildings, includeMinorRoads);
 
   const allowedHighways = includeMinorRoads ? ROAD_HIGHWAYS : MAJOR_HIGHWAYS;
 
@@ -736,13 +871,18 @@ out tags geom;
 
       const buildings: CityBuilding[] = [];
       const roads: CityRoad[] = [];
+      const bridges: CityPolygon[] = [];
       const water: CityPolygon[] = [];
       const waterLines: CityWaterway[] = [];
       const parks: CityPolygon[] = [];
 
       for (const el of elements) {
-        if (el.type === 'relation' && el.members && el.tags && isWaterPolygonTag(el.tags)) {
-          if (water.length >= 300) continue;
+        if (el.type === 'relation' && el.members && el.tags) {
+          const isWaterRel = isWaterPolygonTag(el.tags);
+          const isBldgRel = includeBuildings && isBuildingTag(el.tags);
+          const isBridgeRel = isBridgePolygonTag(el.tags);
+          if (!isWaterRel && !isBldgRel && !isBridgeRel) continue;
+
           const outerSegs: NormalizedPoint[][] = [];
           const innerSegs: NormalizedPoint[][] = [];
           for (const m of el.members) {
@@ -753,15 +893,40 @@ out tags geom;
           }
           const outerRings = assembleMultipolygonRings(outerSegs);
           const innerRings = assembleMultipolygonRings(innerSegs);
-          outerRings.forEach((outer, idx) => {
-            if (water.length < 300) {
-              water.push({
-                id: `wr-${el.id}-${idx}`,
-                polygon: outer,
-                holes: innerRings.length > 0 ? innerRings : undefined,
-              });
-            }
-          });
+
+          if (isWaterRel) {
+            outerRings.forEach((outer, idx) => {
+              if (water.length < 300) {
+                water.push({
+                  id: `wr-${el.id}-${idx}`,
+                  polygon: outer,
+                  holes: innerRings.length > 0 ? innerRings : undefined,
+                });
+              }
+            });
+          } else if (isBldgRel) {
+            const heightMeters = parseBuildingHeight(el.tags);
+            outerRings.forEach((outer, idx) => {
+              if (buildings.length < 7500) {
+                buildings.push({
+                  id: `br-rel-${el.id}-${idx}`,
+                  polygon: outer,
+                  holes: innerRings.length > 0 ? innerRings : undefined,
+                  heightMeters,
+                });
+              }
+            });
+          } else if (isBridgeRel) {
+            outerRings.forEach((outer, idx) => {
+              if (bridges.length < 300) {
+                bridges.push({
+                  id: `brg-${el.id}-${idx}`,
+                  polygon: outer,
+                  holes: innerRings.length > 0 ? innerRings : undefined,
+                });
+              }
+            });
+          }
           continue;
         }
         if (el.type !== 'way' || !el.geometry || el.geometry.length < 2 || !el.tags) {
@@ -773,9 +938,9 @@ out tags geom;
         const tags = el.tags;
         if (
           includeBuildings &&
-          tags.building &&
+          isBuildingTag(tags) &&
           rawPts.length >= 3 &&
-          buildings.length < 4500
+          buildings.length < 7500
         ) {
           const clipped = clipPolygonToUnitSquare(rawPts);
           if (clipped.length >= 3) {
@@ -788,18 +953,37 @@ out tags geom;
         } else if (
           tags.highway &&
           allowedHighways.has(tags.highway) &&
-          roads.length < 2200
+          roads.length < 3500
         ) {
           const segs = clipPolylineToUnitSquare(rawPts);
+          const isBridge = isBridgeRoadTag(tags) || undefined;
           segs.forEach((pts, idx) => {
-            if (roads.length < 2200) {
+            if (roads.length < 3500) {
               roads.push({
                 id: `r-${el.id}-${idx}`,
                 points: pts,
                 tier: classifyRoad(tags.highway),
+                isBridge,
               });
             }
           });
+        } else if (isRailBridgeTag(tags) && roads.length < 3500) {
+          const segs = clipPolylineToUnitSquare(rawPts);
+          segs.forEach((pts, idx) => {
+            if (roads.length < 3500) {
+              roads.push({
+                id: `rb-${el.id}-${idx}`,
+                points: pts,
+                tier: 'secondary',
+                isBridge: true,
+              });
+            }
+          });
+        } else if (isBridgePolygonTag(tags) && rawPts.length >= 3 && bridges.length < 300) {
+          const clipped = clipPolygonToUnitSquare(rawPts);
+          if (clipped.length >= 3) {
+            bridges.push({ id: `br-${el.id}`, polygon: clipped });
+          }
         } else if (isWaterPolygonTag(tags) && rawPts.length >= 3 && water.length < 300) {
           const clipped = clipPolygonToUnitSquare(rawPts);
           if (clipped.length >= 3) {
@@ -832,6 +1016,7 @@ out tags geom;
       const hasAny =
         buildings.length > 0 ||
         roads.length > 0 ||
+        bridges.length > 0 ||
         water.length > 0 ||
         waterLines.length > 0 ||
         parks.length > 0;
@@ -840,6 +1025,7 @@ out tags geom;
           bounds: qBounds,
           buildings,
           roads,
+          bridges,
           water,
           waterLines,
           parks,
@@ -866,6 +1052,7 @@ out tags geom;
     bounds: qBounds,
     buildings: [],
     roads: [],
+    bridges: [],
     water: [],
     waterLines: [],
     parks: [],

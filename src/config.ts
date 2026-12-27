@@ -4,6 +4,7 @@ export interface AppConfig {
   port: number;
   host: string;
   corsOrigins: string[];
+  trustProxy: boolean | string | string[];
   authStore: AuthStoreMode;
   databaseUrl: string;
   sessionCookieName: string;
@@ -18,6 +19,21 @@ export interface AppConfig {
 function parseBool(value: string | undefined, fallback: boolean): boolean {
   if (!value) return fallback;
   return value.toLowerCase() === 'true' || value === '1';
+}
+
+function parseTrustProxy(value: string | undefined): boolean | string | string[] {
+  const trimmed = value?.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'true') return true;
+  if (lower === 'false') return false;
+  if (trimmed.includes(',')) {
+    return trimmed
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return trimmed;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -42,6 +58,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     port: Number(env.PORT) || 4000,
     host: env.HOST?.trim() || '127.0.0.1',
     corsOrigins,
+    trustProxy: parseTrustProxy(env.TRUST_PROXY),
     authStore,
     databaseUrl,
     sessionCookieName: env.SESSION_COOKIE_NAME?.trim() || 'zmi_session',

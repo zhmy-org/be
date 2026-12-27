@@ -88,6 +88,7 @@ export interface NormalizedPoint {
 export interface CityBuilding {
   id: string;
   polygon: NormalizedPoint[];
+  holes?: NormalizedPoint[][];
   heightMeters: number;
 }
 
@@ -95,6 +96,7 @@ export interface CityRoad {
   id: string;
   points: NormalizedPoint[];
   tier: 'motorway' | 'primary' | 'secondary' | 'residential';
+  isBridge?: boolean;
 }
 
 export interface CityPolygon {
@@ -113,6 +115,7 @@ export interface CityData {
   bounds: GeoBounds;
   buildings: CityBuilding[];
   roads: CityRoad[];
+  bridges?: CityPolygon[];
   water: CityPolygon[];
   waterLines?: CityWaterway[];
   parks: CityPolygon[];

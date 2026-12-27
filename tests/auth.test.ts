@@ -8,16 +8,19 @@ function extractCookie(setCookieHeader: string | string[] | undefined): string {
   return raw.split(';')[0];
 }
 
-describe('Auth & RBAC routes', () => {
-  it('returns healthy status from /health', async () => {
+describe('Auth, RBAC & security headers', () => {
+  it('returns healthy status from /health with helmet security headers', async () => {
     const app = await buildApp({ authRepo: new MemoryAuthRepository() });
     const res = await app.inject({ method: 'GET', url: '/health' });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ status: 'ok', service: 'zhmy-be' });
+    // @fastify/helmet headers (SIG-032)
+    expect(res.headers['x-content-type-options']).toBe('nosniff');
+    expect(res.headers['content-security-policy']).toContain("default-src 'none'");
     await app.close();
   });
 
-  it('registers CUSTOMER with Argon2id hash, enforces HttpOnly cookie, /me, duplicate 409, and logout', async () => {
+  it('registers CUSTOMER with portable Argon2id/scrypt hash, HttpOnly cookie, /me, duplicate 409, and logout', async () => {
     const repo = new MemoryAuthRepository();
     const app = await buildApp({ authRepo: repo });
 
@@ -45,10 +48,10 @@ describe('Auth & RBAC routes', () => {
     const cookie = extractCookie(reg.headers['set-cookie']);
     expect(cookie.startsWith('zmi_session=')).toBe(true);
 
-    // Stored hash must use Argon2id (never plaintext)
+    // Portable assertion for Node 24+ ($argon2id$) and Node 22 fallback ($scrypt$) (SIG-033)
     const stored = await repo.findUserByEmail('buyer@example.com');
     expect(stored).not.toBeNull();
-    expect(stored!.passwordHash.startsWith('$argon2id$')).toBe(true);
+    expect(stored!.passwordHash).toMatch(/^\$(argon2id|scrypt)\$/);
     expect(stored!.passwordHash).not.toContain('StrongPassword123!');
 
     // Duplicate registration returns 409
@@ -111,6 +114,65 @@ describe('Auth & RBAC routes', () => {
       payload: { email: 'nope@example.com', password: 'wrong' },
     });
     expect(blocked.statusCode).toBe(429);
+
+    await app.close();
+  });
+
+  it('enforces global rate limit across unthrottled routes like /health', async () => {
+    const app = await buildApp({
+      authRepo: new MemoryAuthRepository(),
+      globalRateLimitMax: 2,
+    });
+
+    expect((await app.inject({ method: 'GET', url: '/health' })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/health' })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/health' })).statusCode).toBe(429);
+
+    await app.close();
+  });
+
+  it('avoids instant timing short-circuit when logging in with unknown email (SIG-036)', async () => {
+    const repo = new MemoryAuthRepository();
+    const app = await buildApp({ authRepo: repo });
+
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        email: 'real@example.com',
+        password: 'RealPassword123!',
+        name: 'Real User',
+      },
+    });
+
+    // Warm dummy hash cache once so comparison measures KDF vs KDF
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'warm@example.com', password: 'wrong' },
+    });
+
+    const t0 = performance.now();
+    const missingRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'unknown@example.com', password: 'wrong' },
+    });
+    const missingMs = performance.now() - t0;
+
+    const t1 = performance.now();
+    const realRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'real@example.com', password: 'wrong' },
+    });
+    const realMs = performance.now() - t1;
+
+    expect(missingRes.statusCode).toBe(401);
+    expect(realRes.statusCode).toBe(401);
+    // Both paths should take roughly similar KDF time (not 300x faster!)
+    expect(missingMs).toBeGreaterThan(20);
+    expect(realMs / Math.max(1, missingMs)).toBeLessThan(5);
 
     await app.close();
   });

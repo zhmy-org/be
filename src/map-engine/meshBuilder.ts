@@ -11,7 +11,7 @@ import type {
   Tier1PreviewResponse,
 } from './types.js';
 
-export const MAX_PREVIEW_GRID = 84;
+export const MAX_PREVIEW_GRID = 112;
 
 export interface UnifiedBuildResult {
   baseGeometry: THREE.BufferGeometry;
@@ -431,19 +431,32 @@ function buildUnifiedInternal(
 
   const cellCols = cols - 1;
   const cellRows = rows - 1;
-  const waterCellMask = new Uint8Array(cellCols * cellRows);
+  const waterVertSdf = new Float32Array(cols * rows);
+  waterVertSdf.fill(1);
   let waterCutoutCells = 0;
+
+  const minDistSqToRing = (x: number, y: number, ring: NormalizedPoint[]): number => {
+    let best = Infinity;
+    const len = ring.length;
+    for (let i = 0; i < len; i++) {
+      const a = ring[i];
+      const b = ring[(i + 1) % len];
+      const dSq = distToSegSq(x, y, a.x, a.y, b.x, b.y);
+      if (dSq < best) best = dSq;
+    }
+    return best;
+  };
 
   if (settings.layers.water && settings.waterCutout && cityData) {
     const waterBoxes = cityData.water.map((w) => ({
       outer: toPolyBBox(w.polygon),
       holes: (w.holes ?? []).map(toPolyBBox),
     }));
-    const minCell = Math.max(1 / cellCols, 1 / cellRows) * 0.85;
+    const minCell = Math.max(1 / cellCols, 1 / cellRows) * 0.62;
     const lineSegs = (cityData.waterLines ?? []).flatMap((wl) => {
       const r = Math.max(
         minCell,
-        wl.tier === 'river' ? 0.012 : wl.tier === 'canal' ? 0.0085 : 0.006
+        wl.tier === 'river' ? 0.0085 : wl.tier === 'canal' ? 0.0065 : 0.005
       );
       const rSq = r * r;
       const out: Array<{
@@ -455,6 +468,7 @@ function buildUnifiedInternal(
         maxX: number;
         minY: number;
         maxY: number;
+        r: number;
         rSq: number;
       }> = [];
       for (let i = 0; i < wl.points.length - 1; i++) {
@@ -469,6 +483,7 @@ function buildUnifiedInternal(
           maxX: Math.max(a.x, b.x) + r,
           minY: Math.min(a.y, b.y) - r,
           maxY: Math.max(a.y, b.y) + r,
+          r,
           rSq,
         });
       }
@@ -476,10 +491,12 @@ function buildUnifiedInternal(
     });
 
     if (waterBoxes.length > 0 || lineSegs.length > 0) {
-      for (let r = 0; r < cellRows; r++) {
-        const ny = (r + 0.5) / cellRows;
-        for (let c = 0; c < cellCols; c++) {
-          const nx = (c + 0.5) / cellCols;
+      const inWater = new Uint8Array(cols * rows);
+      for (let r = 0; r < rows; r++) {
+        const ny = r / cellRows;
+        for (let c = 0; c < cols; c++) {
+          const nx = c / cellCols;
+          const idx = r * cols + c;
           let hit = false;
           for (let i = 0; i < waterBoxes.length; i++) {
             const wb = waterBoxes[i];
@@ -513,17 +530,332 @@ function buildUnifiedInternal(
             }
           }
           if (hit) {
-            waterCellMask[r * cellCols + c] = 1;
-            waterCutoutCells++;
-            normalizedHeights[r * cols + c] = 0;
-            normalizedHeights[r * cols + (c + 1)] = 0;
-            normalizedHeights[(r + 1) * cols + c] = 0;
-            normalizedHeights[(r + 1) * cols + (c + 1)] = 0;
+            inWater[idx] = 1;
+            normalizedHeights[idx] = 0;
+          }
+        }
+      }
+
+      const isBoundaryVert = new Uint8Array(cols * rows);
+      for (let r = 0; r < cellRows; r++) {
+        for (let c = 0; c < cellCols; c++) {
+          const tl = r * cols + c;
+          const tr = tl + 1;
+          const bl = tl + cols;
+          const br = bl + 1;
+          const sum = inWater[tl] + inWater[tr] + inWater[bl] + inWater[br];
+          if (sum !== 0 && sum !== 4) {
+            isBoundaryVert[tl] = 1;
+            isBoundaryVert[tr] = 1;
+            isBoundaryVert[bl] = 1;
+            isBoundaryVert[br] = 1;
+          }
+        }
+      }
+
+      // Dilate by 1 ring so exact SDF & outward shoreline gradients remain smooth 2–3 cells from shore
+      const isNearShore = new Uint8Array(isBoundaryVert);
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const idx = r * cols + c;
+          if (!isBoundaryVert[idx]) continue;
+          if (r > 0) isNearShore[idx - cols] = 1;
+          if (r + 1 < rows) isNearShore[idx + cols] = 1;
+          if (c > 0) isNearShore[idx - 1] = 1;
+          if (c + 1 < cols) isNearShore[idx + 1] = 1;
+        }
+      }
+
+      const searchPad = 3.0 * Math.max(1 / cellCols, 1 / cellRows);
+      for (let r = 0; r < rows; r++) {
+        const ny = r / cellRows;
+        for (let c = 0; c < cols; c++) {
+          const idx = r * cols + c;
+          if (!isNearShore[idx]) {
+            waterVertSdf[idx] = inWater[idx] ? -searchPad : searchPad;
+            continue;
+          }
+          const nx = c / cellCols;
+          if (inWater[idx] === 1) {
+            let minSdf = Infinity;
+            for (let i = 0; i < waterBoxes.length; i++) {
+              const wb = waterBoxes[i];
+              if (!pointInPolyBBox(nx, ny, wb.outer)) continue;
+              let inHole = false;
+              for (let h = 0; h < wb.holes.length; h++) {
+                if (pointInPolyBBox(nx, ny, wb.holes[h])) {
+                  inHole = true;
+                  break;
+                }
+              }
+              if (inHole) continue;
+              let dSq = minDistSqToRing(nx, ny, wb.outer.poly);
+              for (let h = 0; h < wb.holes.length; h++) {
+                const hdSq = minDistSqToRing(nx, ny, wb.holes[h].poly);
+                if (hdSq < dSq) dSq = hdSq;
+              }
+              const sdf = -Math.sqrt(dSq);
+              if (sdf < minSdf) minSdf = sdf;
+            }
+            for (let i = 0; i < lineSegs.length; i++) {
+              const s = lineSegs[i];
+              if (nx < s.minX || nx > s.maxX || ny < s.minY || ny > s.maxY) continue;
+              const dSq = distToSegSq(nx, ny, s.ax, s.ay, s.bx, s.by);
+              if (dSq <= s.rSq) {
+                const sdf = Math.sqrt(dSq) - s.r;
+                if (sdf < minSdf) minSdf = sdf;
+              }
+            }
+            waterVertSdf[idx] = Number.isFinite(minSdf) ? Math.min(-1e-5, minSdf) : -1e-5;
+          } else {
+            let minSdf = searchPad;
+            for (let i = 0; i < waterBoxes.length; i++) {
+              const wb = waterBoxes[i];
+              if (
+                nx < wb.outer.minX - searchPad ||
+                nx > wb.outer.maxX + searchPad ||
+                ny < wb.outer.minY - searchPad ||
+                ny > wb.outer.maxY + searchPad
+              ) {
+                continue;
+              }
+              let dSq = minDistSqToRing(nx, ny, wb.outer.poly);
+              for (let h = 0; h < wb.holes.length; h++) {
+                const hdSq = minDistSqToRing(nx, ny, wb.holes[h].poly);
+                if (hdSq < dSq) dSq = hdSq;
+              }
+              const sdf = Math.sqrt(dSq);
+              if (sdf < minSdf) minSdf = sdf;
+            }
+            for (let i = 0; i < lineSegs.length; i++) {
+              const s = lineSegs[i];
+              if (
+                nx < s.minX - searchPad ||
+                nx > s.maxX + searchPad ||
+                ny < s.minY - searchPad ||
+                ny > s.maxY + searchPad
+              ) {
+                continue;
+              }
+              const dSq = distToSegSq(nx, ny, s.ax, s.ay, s.bx, s.by);
+              const sdf = Math.sqrt(dSq) - s.r;
+              if (sdf < minSdf) minSdf = sdf;
+            }
+            waterVertSdf[idx] = Math.max(1e-5, minSdf);
           }
         }
       }
     }
   }
+
+  const sampleWaterSdf = (nx: number, ny: number): number => {
+    const cx = Math.max(0, Math.min(1, nx)) * cellCols;
+    const cy = Math.max(0, Math.min(1, ny)) * cellRows;
+    const x0 = Math.floor(cx);
+    const y0 = Math.floor(cy);
+    const x1 = Math.min(cellCols, x0 + 1);
+    const y1 = Math.min(cellRows, y0 + 1);
+    const fx = cx - x0;
+    const fy = cy - y0;
+    const s00 = waterVertSdf[y0 * cols + x0];
+    const s10 = waterVertSdf[y0 * cols + x1];
+    const s01 = waterVertSdf[y1 * cols + x0];
+    const s11 = waterVertSdf[y1 * cols + x1];
+    return (
+      s00 * (1 - fx) * (1 - fy) +
+      s10 * fx * (1 - fy) +
+      s01 * (1 - fx) * fy +
+      s11 * fx * fy
+    );
+  };
+
+  const sampleWaterGrad = (
+    nx: number,
+    ny: number
+  ): { gx: number; gy: number; mag: number } => {
+    const h = 0.5 / Math.max(cellCols, cellRows);
+    const dx = sampleWaterSdf(nx + h, ny) - sampleWaterSdf(nx - h, ny);
+    const dy = sampleWaterSdf(nx, ny + h) - sampleWaterSdf(nx, ny - h);
+    const mag = Math.hypot(dx, dy);
+    if (mag < 1e-8) return { gx: 0, gy: 0, mag: 0 };
+    return { gx: dx / mag, gy: dy / mag, mag };
+  };
+
+  /**
+   * Option A: keeps roads 100% continuous without chopping.
+   * - Short bank-to-bank crossings (opposite bank normals) stay straight as implicit bridges.
+   * - Riverside segments hugging one bank are nudged smoothly onto dry land along ∇waterVertSdf.
+   */
+  const resolveRoadOverWater = (
+    points: NormalizedPoint[],
+    landMargin: number
+  ): NormalizedPoint[] => {
+    if (points.length < 2) return points;
+    const maxStep = 0.5 / Math.max(cellCols, cellRows);
+
+    let touchesWater = false;
+    for (let i = 0; i < points.length - 1 && !touchesWater; i++) {
+      const p0 = points[i];
+      const p1 = points[i + 1];
+      const n = Math.max(1, Math.ceil(Math.hypot(p1.x - p0.x, p1.y - p0.y) / maxStep));
+      for (let k = 0; k <= n; k++) {
+        const u = k / n;
+        if (
+          sampleWaterSdf(
+            p0.x + (p1.x - p0.x) * u,
+            p0.y + (p1.y - p0.y) * u
+          ) < landMargin
+        ) {
+          touchesWater = true;
+          break;
+        }
+      }
+    }
+    if (!touchesWater) return points;
+
+    // Subdivide only segments that touch water so dry portions stay lightweight
+    const pts: NormalizedPoint[] = [{ x: points[0].x, y: points[0].y }];
+    for (let i = 0; i < points.length - 1; i++) {
+      const p0 = points[i];
+      const p1 = points[i + 1];
+      const n = Math.max(1, Math.ceil(Math.hypot(p1.x - p0.x, p1.y - p0.y) / maxStep));
+      let segWet = false;
+      for (let k = 0; k <= n; k++) {
+        const u = k / n;
+        if (
+          sampleWaterSdf(
+            p0.x + (p1.x - p0.x) * u,
+            p0.y + (p1.y - p0.y) * u
+          ) < landMargin
+        ) {
+          segWet = true;
+          break;
+        }
+      }
+      if (!segWet) {
+        pts.push({ x: p1.x, y: p1.y });
+      } else {
+        for (let k = 1; k <= n; k++) {
+          const u = k / n;
+          pts.push({
+            x: p0.x + (p1.x - p0.x) * u,
+            y: p0.y + (p1.y - p0.y) * u,
+          });
+        }
+      }
+    }
+
+    // Identify maximal contiguous wet runs and resolve each independently
+    let idx = 0;
+    while (idx < pts.length) {
+      if (sampleWaterSdf(pts[idx].x, pts[idx].y) >= landMargin) {
+        idx++;
+        continue;
+      }
+      const startIdx = idx;
+      while (idx + 1 < pts.length && sampleWaterSdf(pts[idx + 1].x, pts[idx + 1].y) < landMargin) {
+        idx++;
+      }
+      const endIdx = idx;
+      idx++;
+
+      const hasEntryBank = startIdx > 0;
+      const hasExitBank = endIdx < pts.length - 1;
+      const entryGrad = sampleWaterGrad(pts[startIdx].x, pts[startIdx].y);
+      const exitGrad = sampleWaterGrad(pts[endIdx].x, pts[endIdx].y);
+
+      const pathStart = Math.max(0, startIdx - 1);
+      const pathEnd = Math.min(pts.length - 1, endIdx + 1);
+      let wetPathLen = 0;
+      for (let k = pathStart; k < pathEnd; k++) {
+        wetPathLen += Math.hypot(pts[k + 1].x - pts[k].x, pts[k + 1].y - pts[k].y);
+      }
+      const chordLen = Math.hypot(
+        pts[pathEnd].x - pts[pathStart].x,
+        pts[pathEnd].y - pts[pathStart].y
+      );
+
+      // Implicit bridge: short straight crossing between two opposite riverbanks
+      const isOppositeBanks =
+        hasEntryBank &&
+        hasExitBank &&
+        entryGrad.mag > 1e-5 &&
+        exitGrad.mag > 1e-5 &&
+        entryGrad.gx * exitGrad.gx + entryGrad.gy * exitGrad.gy < -0.15;
+      if (
+        isOppositeBanks &&
+        wetPathLen <= 0.18 &&
+        chordLen / Math.max(1e-6, wetPathLen) >= 0.7
+      ) {
+        continue;
+      }
+
+      // Bank-hugger snap along outward SDF gradient (keeps consistent bank side)
+      let pushDir: { x: number; y: number } | null = null;
+      if (hasEntryBank && entryGrad.mag > 1e-5) {
+        pushDir = { x: entryGrad.gx, y: entryGrad.gy };
+      } else if (hasExitBank && exitGrad.mag > 1e-5) {
+        pushDir = { x: exitGrad.gx, y: exitGrad.gy };
+      }
+
+      const projectOntoLand = (pt: NormalizedPoint, maxIters: number): NormalizedPoint => {
+        let x = pt.x;
+        let y = pt.y;
+        for (let iter = 0; iter < maxIters; iter++) {
+          const sdf = sampleWaterSdf(x, y);
+          if (sdf >= landMargin) break;
+          const g = sampleWaterGrad(x, y);
+          if (
+            g.mag > 1e-5 &&
+            (!pushDir || g.gx * pushDir.x + g.gy * pushDir.y >= -0.35)
+          ) {
+            if (!pushDir) {
+              pushDir = { x: g.gx, y: g.gy };
+            } else {
+              const bx = 0.35 * pushDir.x + 0.65 * g.gx;
+              const by = 0.35 * pushDir.y + 0.65 * g.gy;
+              const bLen = Math.hypot(bx, by);
+              if (bLen > 1e-6) {
+                pushDir = { x: bx / bLen, y: by / bLen };
+              }
+            }
+          }
+          if (!pushDir) break;
+          const step = Math.min(maxStep * 1.6, Math.max(0.0008, landMargin - sdf + 0.0004));
+          x = Math.max(0.002, Math.min(0.998, x + pushDir.x * step));
+          y = Math.max(0.002, Math.min(0.998, y + pushDir.y * step));
+        }
+        return { x, y };
+      };
+
+      for (let k = startIdx; k <= endIdx; k++) {
+        pts[k] = projectOntoLand(pts[k], 6);
+      }
+
+      // 2 gentle Laplacian smoothing passes across the snapped shoreline arc
+      const sLo = Math.max(1, startIdx - 1);
+      const sHi = Math.min(pts.length - 2, endIdx + 1);
+      for (let pass = 0; pass < 2; pass++) {
+        const snapshot = pts.slice(sLo - 1, sHi + 2);
+        for (let k = sLo; k <= sHi; k++) {
+          const prev = snapshot[k - sLo];
+          const curr = snapshot[k - sLo + 1];
+          const next = snapshot[k - sLo + 2];
+          pts[k] = {
+            x: 0.25 * prev.x + 0.5 * curr.x + 0.25 * next.x,
+            y: 0.25 * prev.y + 0.5 * curr.y + 0.25 * next.y,
+          };
+        }
+      }
+      for (let k = sLo; k <= sHi; k++) {
+        if (sampleWaterSdf(pts[k].x, pts[k].y) < landMargin) {
+          pts[k] = projectOntoLand(pts[k], 2);
+        }
+      }
+    }
+
+    return pts;
+  };
 
   const greenVertMask = new Uint8Array(cols * rows);
   if (settings.layers.greenery && cityData && cityData.parks.length > 0) {
@@ -573,13 +905,7 @@ function buildUnifiedInternal(
   const posOut: number[] = [];
   const colOut: number[] = [];
   const sideColor = new THREE.Color('#cfc9bc');
-
-  const isCut = (r: number, c: number) =>
-    r < 0 ||
-    r >= cellRows ||
-    c < 0 ||
-    c >= cellCols ||
-    waterCellMask[r * cellCols + c] === 1;
+  const previewWaterLipZ = Math.max(0.3, baseMm * 0.12);
 
   const pushTriC = (
     ax: number,
@@ -605,97 +931,226 @@ function buildUnifiedInternal(
     colOut.push(ar, ag, ab, br, bg, bb, cr, cg, cb);
   };
 
+  interface CellVert {
+    x: number;
+    y: number;
+    z: number;
+    r: number;
+    g: number;
+    b: number;
+  }
+
+  const makeVert = (idx: number, x: number, y: number): CellVert => ({
+    x,
+    y,
+    z: heightsZ[idx],
+    r: vertColorsR[idx],
+    g: vertColorsG[idx],
+    b: vertColorsB[idx],
+  });
+
+  const lerpVert = (a: CellVert, b: CellVert, sA: number, sB: number): CellVert => {
+    const denom = sA - sB;
+    const rawT = Math.abs(denom) > 1e-12 ? sA / denom : 0.5;
+    const t = Math.max(0.03, Math.min(0.97, rawT));
+    return {
+      x: a.x + (b.x - a.x) * t,
+      y: a.y + (b.y - a.y) * t,
+      z: a.z + (b.z - a.z) * t,
+      r: a.r + (b.r - a.r) * t,
+      g: a.g + (b.g - a.g) * t,
+      b: a.b + (b.b - a.b) * t,
+    };
+  };
+
+  const emitWall = (a: CellVert, b: CellVert, zFloor: number) => {
+    pushTriC(
+      a.x, a.y, a.z, sideColor.r, sideColor.g, sideColor.b,
+      a.x, a.y, zFloor, sideColor.r, sideColor.g, sideColor.b,
+      b.x, b.y, zFloor, sideColor.r, sideColor.g, sideColor.b
+    );
+    pushTriC(
+      a.x, a.y, a.z, sideColor.r, sideColor.g, sideColor.b,
+      b.x, b.y, zFloor, sideColor.r, sideColor.g, sideColor.b,
+      b.x, b.y, b.z, sideColor.r, sideColor.g, sideColor.b
+    );
+  };
+
+  const emitLandPoly = (verts: CellVert[], shoreEdges: Array<[CellVert, CellVert]>) => {
+    if (verts.length < 3) return;
+    const vStart = verts[0];
+    for (let k = 1; k < verts.length - 1; k++) {
+      const vb = verts[k];
+      const vc = verts[k + 1];
+      pushTriC(
+        vStart.x, vStart.y, vStart.z, vStart.r, vStart.g, vStart.b,
+        vb.x, vb.y, vb.z, vb.r, vb.g, vb.b,
+        vc.x, vc.y, vc.z, vc.r, vc.g, vc.b
+      );
+      if (!openShell) {
+        pushTriC(
+          vStart.x, vStart.y, 0, sideColor.r, sideColor.g, sideColor.b,
+          vc.x, vc.y, 0, sideColor.r, sideColor.g, sideColor.b,
+          vb.x, vb.y, 0, sideColor.r, sideColor.g, sideColor.b
+        );
+      }
+    }
+    const wallFloor = openShell ? previewWaterLipZ : 0;
+    for (let i = 0; i < shoreEdges.length; i++) {
+      emitWall(shoreEdges[i][0], shoreEdges[i][1], wallFloor);
+    }
+  };
+
   for (let r = 0; r < cellRows; r++) {
     const y0 = getY(r);
     const y1 = getY(r + 1);
     for (let c = 0; c < cellCols; c++) {
-      if (waterCellMask[r * cellCols + c] === 1) continue;
+      const tl = r * cols + c;
+      const tr = tl + 1;
+      const bl = tl + cols;
+      const br = bl + 1;
+
+      const s0 = waterVertSdf[tl];
+      const s1 = waterVertSdf[bl];
+      const s2 = waterVertSdf[br];
+      const s3 = waterVertSdf[tr];
+
+      const l0 = s0 >= 0;
+      const l1 = s1 >= 0;
+      const l2 = s2 >= 0;
+      const l3 = s3 >= 0;
+      const mask = (l0 ? 1 : 0) | (l1 ? 2 : 0) | (l2 ? 4 : 0) | (l3 ? 8 : 0);
+
+      if (mask === 0) {
+        waterCutoutCells++;
+        continue;
+      }
 
       const x0 = getX(c);
       const x1 = getX(c + 1);
-      const tl = r * cols + c;
-      const tr = r * cols + (c + 1);
-      const bl = (r + 1) * cols + c;
-      const br = (r + 1) * cols + (c + 1);
+      const v0 = makeVert(tl, x0, y0);
+      const v1 = makeVert(bl, x0, y1);
+      const v2 = makeVert(br, x1, y1);
+      const v3 = makeVert(tr, x1, y0);
 
-      const zTL = heightsZ[tl];
-      const zTR = heightsZ[tr];
-      const zBL = heightsZ[bl];
-      const zBR = heightsZ[br];
+      if (mask === 15) {
+        pushTriC(
+          v0.x, v0.y, v0.z, v0.r, v0.g, v0.b,
+          v1.x, v1.y, v1.z, v1.r, v1.g, v1.b,
+          v3.x, v3.y, v3.z, v3.r, v3.g, v3.b
+        );
+        pushTriC(
+          v3.x, v3.y, v3.z, v3.r, v3.g, v3.b,
+          v1.x, v1.y, v1.z, v1.r, v1.g, v1.b,
+          v2.x, v2.y, v2.z, v2.r, v2.g, v2.b
+        );
+        if (!openShell) {
+          pushTriC(
+            v0.x, v0.y, 0, sideColor.r, sideColor.g, sideColor.b,
+            v3.x, v3.y, 0, sideColor.r, sideColor.g, sideColor.b,
+            v1.x, v1.y, 0, sideColor.r, sideColor.g, sideColor.b
+          );
+          pushTriC(
+            v3.x, v3.y, 0, sideColor.r, sideColor.g, sideColor.b,
+            v2.x, v2.y, 0, sideColor.r, sideColor.g, sideColor.b,
+            v1.x, v1.y, 0, sideColor.r, sideColor.g, sideColor.b
+          );
+          if (c === 0) emitWall(v0, v1, 0);
+          if (r === cellRows - 1) emitWall(v1, v2, 0);
+          if (c === cellCols - 1) emitWall(v2, v3, 0);
+          if (r === 0) emitWall(v3, v0, 0);
+        }
+        continue;
+      }
 
-      // Top surface (emitted in both full watertight and Tier 1 open-shell modes)
-      pushTriC(
-        x0, y0, zTL, vertColorsR[tl], vertColorsG[tl], vertColorsB[tl],
-        x0, y1, zBL, vertColorsR[bl], vertColorsG[bl], vertColorsB[bl],
-        x1, y0, zTR, vertColorsR[tr], vertColorsG[tr], vertColorsB[tr]
-      );
-      pushTriC(
-        x1, y0, zTR, vertColorsR[tr], vertColorsG[tr], vertColorsB[tr],
-        x0, y1, zBL, vertColorsR[bl], vertColorsG[bl], vertColorsB[bl],
-        x1, y1, zBR, vertColorsR[br], vertColorsG[br], vertColorsB[br]
-      );
+      // Mixed shoreline cell (Marching Squares sub-cell clipping)
+      waterCutoutCells++;
+      const corners = [v0, v1, v2, v3];
+      const sdfs = [s0, s1, s2, s3];
+      const lands = [l0, l1, l2, l3];
+      const edgeCache: Array<CellVert | null> = [null, null, null, null];
+      const getEdgeCross = (edgeIdx: number): CellVert => {
+        const cached = edgeCache[edgeIdx];
+        if (cached) return cached;
+        const nextIdx = (edgeIdx + 1) % 4;
+        const cross = lerpVert(corners[edgeIdx], corners[nextIdx], sdfs[edgeIdx], sdfs[nextIdx]);
+        edgeCache[edgeIdx] = cross;
+        return cross;
+      };
 
-      // In Tier 1 open-shell mode, OMIT the bottom cap (Z=0) and ALL vertical walls
+      if (mask === 5) {
+        const sCenter = 0.25 * (s0 + s1 + s2 + s3);
+        const e0 = getEdgeCross(0);
+        const e1 = getEdgeCross(1);
+        const e2 = getEdgeCross(2);
+        const e3 = getEdgeCross(3);
+        if (sCenter < 0) {
+          emitLandPoly([v0, e0, e3], [[e0, e3]]);
+          emitLandPoly([v2, e2, e1], [[e2, e1]]);
+        } else {
+          emitLandPoly(
+            [v0, e0, e1, v2, e2, e3],
+            [
+              [e0, e1],
+              [e2, e3],
+            ]
+          );
+        }
+      } else if (mask === 10) {
+        const sCenter = 0.25 * (s0 + s1 + s2 + s3);
+        const e0 = getEdgeCross(0);
+        const e1 = getEdgeCross(1);
+        const e2 = getEdgeCross(2);
+        const e3 = getEdgeCross(3);
+        if (sCenter < 0) {
+          emitLandPoly([v1, e1, e0], [[e1, e0]]);
+          emitLandPoly([v3, e3, e2], [[e3, e2]]);
+        } else {
+          emitLandPoly(
+            [v1, e1, e2, v3, e3, e0],
+            [
+              [e1, e2],
+              [e3, e0],
+            ]
+          );
+        }
+      } else {
+        const poly: CellVert[] = [];
+        let shoreStart: CellVert | null = null;
+        let shoreEnd: CellVert | null = null;
+        for (let i = 0; i < 4; i++) {
+          const next = (i + 1) % 4;
+          if (lands[i]) {
+            poly.push(corners[i]);
+          }
+          if (lands[i] !== lands[next]) {
+            const p = getEdgeCross(i);
+            poly.push(p);
+            if (lands[i]) {
+              shoreStart = p;
+            } else {
+              shoreEnd = p;
+            }
+          }
+        }
+        emitLandPoly(poly, shoreStart && shoreEnd ? [[shoreStart, shoreEnd]] : []);
+      }
+
       if (!openShell) {
-        pushTriC(
-          x0, y0, 0, sideColor.r, sideColor.g, sideColor.b,
-          x1, y0, 0, sideColor.r, sideColor.g, sideColor.b,
-          x0, y1, 0, sideColor.r, sideColor.g, sideColor.b
-        );
-        pushTriC(
-          x1, y0, 0, sideColor.r, sideColor.g, sideColor.b,
-          x1, y1, 0, sideColor.r, sideColor.g, sideColor.b,
-          x0, y1, 0, sideColor.r, sideColor.g, sideColor.b
-        );
-
-        if (isCut(r - 1, c)) {
-          pushTriC(
-            x0, y0, zTL, sideColor.r, sideColor.g, sideColor.b,
-            x1, y0, zTR, sideColor.r, sideColor.g, sideColor.b,
-            x1, y0, 0, sideColor.r, sideColor.g, sideColor.b
-          );
-          pushTriC(
-            x0, y0, zTL, sideColor.r, sideColor.g, sideColor.b,
-            x1, y0, 0, sideColor.r, sideColor.g, sideColor.b,
-            x0, y0, 0, sideColor.r, sideColor.g, sideColor.b
-          );
-        }
-        if (isCut(r + 1, c)) {
-          pushTriC(
-            x0, y1, zBL, sideColor.r, sideColor.g, sideColor.b,
-            x0, y1, 0, sideColor.r, sideColor.g, sideColor.b,
-            x1, y1, 0, sideColor.r, sideColor.g, sideColor.b
-          );
-          pushTriC(
-            x0, y1, zBL, sideColor.r, sideColor.g, sideColor.b,
-            x1, y1, 0, sideColor.r, sideColor.g, sideColor.b,
-            x1, y1, zBR, sideColor.r, sideColor.g, sideColor.b
-          );
-        }
-        if (isCut(r, c - 1)) {
-          pushTriC(
-            x0, y0, zTL, sideColor.r, sideColor.g, sideColor.b,
-            x0, y0, 0, sideColor.r, sideColor.g, sideColor.b,
-            x0, y1, 0, sideColor.r, sideColor.g, sideColor.b
-          );
-          pushTriC(
-            x0, y0, zTL, sideColor.r, sideColor.g, sideColor.b,
-            x0, y1, 0, sideColor.r, sideColor.g, sideColor.b,
-            x0, y1, zBL, sideColor.r, sideColor.g, sideColor.b
-          );
-        }
-        if (isCut(r, c + 1)) {
-          pushTriC(
-            x1, y0, zTR, sideColor.r, sideColor.g, sideColor.b,
-            x1, y1, zBR, sideColor.r, sideColor.g, sideColor.b,
-            x1, y1, 0, sideColor.r, sideColor.g, sideColor.b
-          );
-          pushTriC(
-            x1, y0, zTR, sideColor.r, sideColor.g, sideColor.b,
-            x1, y1, 0, sideColor.r, sideColor.g, sideColor.b,
-            x1, y0, 0, sideColor.r, sideColor.g, sideColor.b
-          );
-        }
+        const emitOuterEdge = (edgeIdx: number) => {
+          const nextIdx = (edgeIdx + 1) % 4;
+          if (lands[edgeIdx] && lands[nextIdx]) {
+            emitWall(corners[edgeIdx], corners[nextIdx], 0);
+          } else if (lands[edgeIdx]) {
+            emitWall(corners[edgeIdx], getEdgeCross(edgeIdx), 0);
+          } else if (lands[nextIdx]) {
+            emitWall(getEdgeCross(edgeIdx), corners[nextIdx], 0);
+          }
+        };
+        if (c === 0) emitOuterEdge(0);
+        if (r === cellRows - 1) emitOuterEdge(1);
+        if (c === cellCols - 1) emitOuterEdge(2);
+        if (r === 0) emitOuterEdge(3);
       }
     }
   }
@@ -762,6 +1217,9 @@ function buildUnifiedInternal(
 
   const roadParts: THREE.BufferGeometry[] = [];
   if (settings.layers.roads && cityData) {
+    const hasCutout = Boolean(
+      settings.layers.water && settings.waterCutout && waterCutoutCells > 0
+    );
     for (const road of cityData.roads) {
       const roadW =
         road.tier === 'motorway'
@@ -779,14 +1237,52 @@ function buildUnifiedInternal(
             : road.tier === 'secondary'
               ? 1.25
               : 1.05;
-      const g = createSlopedRoadRibbon(
-        road.points,
+      if (hasCutout && !road.isBridge) {
+        const landMargin = Math.min(
+          0.0045,
+          (roadW * 0.55) / Math.min(widthMm, heightMm)
+        );
+        const resolvedPts = resolveRoadOverWater(road.points, landMargin);
+        const g = createSlopedRoadRibbon(
+          resolvedPts,
+          widthMm,
+          heightMm,
+          roadW,
+          sampleZ,
+          roadH,
+          0.5
+        );
+        if (g) roadParts.push(g);
+      } else {
+        const g = createSlopedRoadRibbon(
+          road.points,
+          widthMm,
+          heightMm,
+          roadW,
+          sampleZ,
+          roadH,
+          0.5
+        );
+        if (g) roadParts.push(g);
+      }
+    }
+    for (const br of cityData.bridges ?? []) {
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const p of br.polygon) {
+        const z = sampleZ(p.x, p.y);
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+      const zBottom = Math.max(0.25, minZ - 0.3);
+      const topZ = maxZ + 1.55;
+      const g = createPolygonPrism(
+        br.polygon,
         widthMm,
         heightMm,
-        roadW,
-        sampleZ,
-        roadH,
-        0.5
+        zBottom,
+        Math.max(0.4, topZ - zBottom),
+        br.holes
       );
       if (g) roadParts.push(g);
     }
@@ -823,7 +1319,8 @@ function buildUnifiedInternal(
         widthMm,
         heightMm,
         zBottom,
-        topZ - zBottom
+        topZ - zBottom,
+        b.holes
       );
       if (g) {
         buildingParts.push(g);

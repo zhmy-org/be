@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { requireAuth, requireRole } from '../auth/middleware.js';
+import { TtlCache } from '../map-engine/cache.js';
 import {
   calculatePriceRsd,
   findFrameSize,
@@ -19,7 +20,28 @@ import { fetchMapFeatures } from '../map-engine/overpass.js';
 import { buildWorkshopJobSpec, slugifyFilename } from '../map-engine/specExporter.js';
 import { buildBinaryStl } from '../map-engine/stlExporter.js';
 import { buildUnifiedSvg } from '../map-engine/svgExporter.js';
-import type { CityData, FabricationSettings, GeoBounds, TerrainGrid } from '../map-engine/types.js';
+import type {
+  CityData,
+  FabricationSettings,
+  GeoBounds,
+  TerrainGrid,
+  Tier1PreviewResponse,
+} from '../map-engine/types.js';
+
+export const MAX_BBOX_SPAN_DEG = 3.0;
+export const MAX_BBOX_SPAN_KM = 250;
+const NOMINATIM_USER_AGENT = 'zmi-radionica-be/0.1 (+https://github.com/zhmy-workshop)';
+
+export interface SearchPlaceResult {
+  displayName: string;
+  shortName: string;
+  lat: number;
+  lng: number;
+  boundingBox?: [number, number, number, number];
+}
+
+const previewCache = new TtlCache<Tier1PreviewResponse>(10 * 60 * 1000, 64);
+const searchCache = new TtlCache<SearchPlaceResult[]>(30 * 60 * 1000, 128);
 
 const mapLayersSchema = z.object({
   elevation: z.boolean().default(true),
@@ -29,27 +51,40 @@ const mapLayersSchema = z.object({
   buildings: z.boolean().default(false),
 });
 
+const boundsSchema = z
+  .object({
+    north: z.number().finite().min(-85).max(85),
+    south: z.number().finite().min(-85).max(85),
+    east: z.number().finite().min(-180).max(180),
+    west: z.number().finite().min(-180).max(180),
+  })
+  .refine((b) => b.north > b.south, { message: 'north must be greater than south' })
+  .refine((b) => b.east > b.west, { message: 'east must be greater than west' })
+  .refine(
+    (b) => b.north - b.south <= MAX_BBOX_SPAN_DEG && b.east - b.west <= MAX_BBOX_SPAN_DEG,
+    { message: `Bounding box exceeds maximum span of ${MAX_BBOX_SPAN_DEG} degrees` }
+  )
+  .refine(
+    (b) => {
+      const dims = computeBoundsDimensionsKm(b);
+      return Math.max(dims.widthKm, dims.heightKm) <= MAX_BBOX_SPAN_KM;
+    },
+    { message: `Bounding box exceeds maximum span of ${MAX_BBOX_SPAN_KM} km` }
+  );
+
 const mapRequestSchema = z.object({
-  bounds: z
-    .object({
-      north: z.number().min(-85).max(85),
-      south: z.number().min(-85).max(85),
-      east: z.number().min(-180).max(180),
-      west: z.number().min(-180).max(180),
-    })
-    .refine((b) => b.north > b.south, { message: 'north must be greater than south' })
-    .refine((b) => b.east > b.west, { message: 'east must be greater than west' }),
+  bounds: boundsSchema,
   mode: z.enum(['terrain', 'city']).default('terrain'),
   frameSizeId: z.string().min(1).default('30x30'),
   woodFinishId: z.string().min(1).default('oak'),
   reliefMaterialId: z.string().min(1).default('pla-ivory'),
-  baseThicknessMm: z.number().min(2).max(10).default(3.5),
-  maxReliefHeightMm: z.number().min(4).max(30).default(14),
-  exaggeration: z.number().min(0.5).max(4).default(1.4),
+  baseThicknessMm: z.number().finite().min(2).max(10).default(3.5),
+  maxReliefHeightMm: z.number().finite().min(4).max(30).default(14),
+  exaggeration: z.number().finite().min(0.5).max(4).default(1.4),
   smoothing: z.number().int().min(0).max(4).default(1),
   resolution: z.number().int().min(40).max(200).default(120),
   contourLayers: z.number().int().min(3).max(24).default(10),
-  buildingScale: z.number().min(0.3).max(2.5).default(1.0),
+  buildingScale: z.number().finite().min(0.3).max(2.5).default(1.0),
   plaqueTitle: z.string().max(80).default('ŽMI RADIONICA'),
   plaqueSubtitle: z.string().max(120).default(''),
   layers: mapLayersSchema.default({
@@ -67,9 +102,44 @@ const exportRequestSchema = mapRequestSchema.extend({
   format: z.enum(['stl', 'png', 'svg', 'json']),
 });
 
+const searchQuerySchema = z.object({
+  q: z.string().trim().min(2).max(120),
+});
+
 export interface MapRoutesOptions {
   previewRateLimitMax: number;
+  searchRateLimitMax: number;
   offlineMapFallback: boolean;
+}
+
+function quantizeBoundsKey(bounds: GeoBounds): string {
+  const q = (v: number) => (Math.round(v / 0.0025) * 0.0025).toFixed(4);
+  return `${q(bounds.south)},${q(bounds.west)},${q(bounds.north)},${q(bounds.east)}`;
+}
+
+function buildPreviewCacheKey(
+  bounds: GeoBounds,
+  settings: FabricationSettings,
+  offline: boolean
+): string {
+  return [
+    offline ? 'off' : 'live',
+    quantizeBoundsKey(bounds),
+    settings.frameSizeId,
+    settings.woodFinishId,
+    settings.reliefMaterialId,
+    settings.baseThicknessMm,
+    settings.maxReliefHeightMm,
+    settings.exaggeration,
+    settings.smoothing,
+    settings.buildingScale,
+    settings.waterCutout ? 1 : 0,
+    settings.layers.elevation ? 1 : 0,
+    settings.layers.water ? 1 : 0,
+    settings.layers.greenery ? 1 : 0,
+    settings.layers.roads ? 1 : 0,
+    settings.layers.buildings ? 1 : 0,
+  ].join('|');
 }
 
 async function fetchMapInputs(
@@ -112,6 +182,96 @@ export async function registerMapRoutes(
   app: FastifyInstance,
   opts: MapRoutesOptions
 ): Promise<void> {
+  // Proxied, cached, rate-limited Nominatim place search (SIG-030)
+  app.get(
+    '/api/v1/maps/search',
+    {
+      config: {
+        rateLimit: {
+          max: opts.searchRateLimitMax,
+          timeWindow: '1 minute',
+          keyGenerator: (req) => req.authUser?.id ?? req.ip,
+        },
+      },
+    },
+    async (request, reply) => {
+      const parsed = searchQuerySchema.safeParse(request.query);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: 'Invalid search query',
+          details: z.flattenError(parsed.error),
+        });
+      }
+
+      const query = parsed.data.q;
+      const cacheKey = query.toLowerCase();
+      const cached = searchCache.get(cacheKey);
+      if (cached) {
+        return reply.code(200).send({ results: cached, cached: true });
+      }
+
+      if (opts.offlineMapFallback) {
+        const mock: SearchPlaceResult[] = [
+          {
+            displayName: `${query}, Serbia`,
+            shortName: query,
+            lat: 44.8176,
+            lng: 20.4569,
+            boundingBox: [44.75, 44.88, 20.38, 20.53],
+          },
+        ];
+        searchCache.set(cacheKey, mock);
+        return reply.code(200).send({ results: mock, cached: false });
+      }
+
+      const url = `https://nominatim.openstreetmap.org/search?format=json&limit=5&q=${encodeURIComponent(query)}`;
+      const controller = new AbortController();
+      const timer = globalThis.setTimeout(() => controller.abort(), 8000);
+      try {
+        const res = await fetch(url, {
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': NOMINATIM_USER_AGENT,
+          },
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          return reply.code(502).send({ error: `Upstream geocoder error (${res.status})` });
+        }
+        const data = (await res.json()) as Array<{
+          display_name: string;
+          lat: string;
+          lon: string;
+          boundingbox?: [string, string, string, string];
+        }>;
+
+        const results: SearchPlaceResult[] = data.map((item) => {
+          const parts = item.display_name.split(',').map((p) => p.trim());
+          return {
+            displayName: item.display_name,
+            shortName: parts.slice(0, 2).join(', '),
+            lat: parseFloat(item.lat),
+            lng: parseFloat(item.lon),
+            boundingBox: item.boundingbox
+              ? [
+                  parseFloat(item.boundingbox[0]),
+                  parseFloat(item.boundingbox[1]),
+                  parseFloat(item.boundingbox[2]),
+                  parseFloat(item.boundingbox[3]),
+                ]
+              : undefined,
+          };
+        });
+        searchCache.set(cacheKey, results);
+        return reply.code(200).send({ results, cached: false });
+      } catch {
+        return reply.code(504).send({ error: 'Geocoder request timed out or failed' });
+      } finally {
+        globalThis.clearTimeout(timer);
+      }
+    }
+  );
+
   app.post(
     '/api/v1/maps/preview',
     {
@@ -129,7 +289,7 @@ export async function registerMapRoutes(
       if (!parsed.success) {
         return reply.code(400).send({
           error: 'Invalid map preview payload',
-          details: parsed.error.flatten(),
+          details: z.flattenError(parsed.error),
         });
       }
 
@@ -160,6 +320,12 @@ export async function registerMapRoutes(
         waterCutout: data.waterCutout,
       };
 
+      const previewKey = buildPreviewCacheKey(data.bounds, settings, opts.offlineMapFallback);
+      const cachedPreview = previewCache.get(previewKey);
+      if (cachedPreview) {
+        return reply.code(200).send(cachedPreview);
+      }
+
       const aspectRatio = frame.innerWidthMm / frame.innerHeightMm;
       const targetLongest = Math.min(MAX_PREVIEW_GRID, settings.resolution);
       const { terrainGrid, cityData } = await fetchMapInputs(
@@ -171,6 +337,7 @@ export async function registerMapRoutes(
       );
 
       const preview = buildTier1Preview(terrainGrid, cityData, frame, settings);
+      previewCache.set(previewKey, preview);
       return reply.code(200).send(preview);
     }
   );
@@ -185,7 +352,7 @@ export async function registerMapRoutes(
       if (!parsed.success) {
         return reply.code(400).send({
           error: 'Invalid export payload',
-          details: parsed.error.flatten(),
+          details: z.flattenError(parsed.error),
         });
       }
 

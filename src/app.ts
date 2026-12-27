@@ -1,5 +1,7 @@
+import compress from '@fastify/compress';
 import cookie from '@fastify/cookie';
 import cors from '@fastify/cors';
+import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { MemoryAuthRepository } from './auth/memoryRepository.js';
@@ -16,6 +18,9 @@ export interface BuildAppOptions {
   loginRateLimitMax?: number;
   registerRateLimitMax?: number;
   previewRateLimitMax?: number;
+  searchRateLimitMax?: number;
+  globalRateLimitMax?: number;
+  sessionCleanupIntervalMs?: number;
   logger?: boolean;
 }
 
@@ -26,7 +31,23 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   const app = Fastify({
     logger: options.logger ?? false,
+    trustProxy: config.trustProxy,
     bodyLimit: 1024 * 1024, // 1 MB
+  });
+
+  await app.register(helmet, {
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'none'"],
+        frameAncestors: ["'none'"],
+      },
+    },
+    crossOriginResourcePolicy: { policy: 'same-origin' },
+  });
+
+  await app.register(compress, {
+    global: true,
+    threshold: 1024,
   });
 
   await app.register(cors, {
@@ -37,10 +58,22 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   await app.register(cookie);
 
   await app.register(rateLimit, {
-    global: false,
+    global: true,
+    max: options.globalRateLimitMax ?? 120,
+    timeWindow: '1 minute',
   });
 
   app.addHook('preHandler', createSessionHook(authRepo, config.sessionCookieName));
+
+  // Periodically prune expired sessions (SIG-036)
+  const cleanupMs = options.sessionCleanupIntervalMs ?? 15 * 60 * 1000;
+  const cleanupTimer =
+    cleanupMs > 0
+      ? globalThis.setInterval(() => {
+          void authRepo.deleteExpiredSessions(new Date()).catch(() => undefined);
+        }, cleanupMs)
+      : null;
+  cleanupTimer?.unref();
 
   app.get('/health', async () => ({
     status: 'ok',
@@ -59,10 +92,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   await registerMapRoutes(app, {
     previewRateLimitMax: options.previewRateLimitMax ?? 30,
+    searchRateLimitMax: options.searchRateLimitMax ?? 20,
     offlineMapFallback: options.offlineMapFallback ?? false,
   });
 
   app.addHook('onClose', async () => {
+    if (cleanupTimer) globalThis.clearInterval(cleanupTimer);
     if (authRepo.close) {
       await authRepo.close();
     }

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requireAuth } from '../auth/middleware.js';
 import {
   generateSessionToken,
+  getDummyPasswordHash,
   hashPassword,
   hashSessionToken,
   verifyPassword,
@@ -60,7 +61,7 @@ export async function seedBootstrapUsers(
     await authRepo.createUser({
       email: seed.email,
       name: seed.name,
-      passwordHash: hashPassword(seed.password),
+      passwordHash: await hashPassword(seed.password),
       role: seed.role,
     });
   }
@@ -87,7 +88,7 @@ export async function registerAuthRoutes(
       if (!parsed.success) {
         return reply.code(400).send({
           error: 'Invalid registration payload',
-          details: parsed.error.flatten(),
+          details: z.flattenError(parsed.error),
         });
       }
 
@@ -97,7 +98,7 @@ export async function registerAuthRoutes(
         user = await authRepo.createUser({
           email,
           name,
-          passwordHash: hashPassword(password),
+          passwordHash: await hashPassword(password),
           role: 'CUSTOMER',
         });
       } catch (err: unknown) {
@@ -140,13 +141,18 @@ export async function registerAuthRoutes(
       if (!parsed.success) {
         return reply.code(400).send({
           error: 'Invalid login payload',
-          details: parsed.error.flatten(),
+          details: z.flattenError(parsed.error),
         });
       }
 
       const { email, password } = parsed.data;
       const user = await authRepo.findUserByEmail(email);
-      if (!user || !verifyPassword(password, user.passwordHash)) {
+      // Always execute KDF verification (using a dummy hash when user is missing)
+      // to eliminate timing side-channel email enumeration (SIG-036).
+      const hashToCheck = user ? user.passwordHash : await getDummyPasswordHash();
+      const passwordValid = await verifyPassword(password, hashToCheck);
+
+      if (!user || !passwordValid) {
         return reply.code(401).send({ error: 'Invalid credentials' });
       }
 
