@@ -1,0 +1,1162 @@
+import { describe, expect, it } from 'vitest';
+import { buildApp } from '../src/app.js';
+import { MemoryAuthRepository } from '../src/auth/memoryRepository.js';
+import { hashPassword } from '../src/auth/password.js';
+import { findFrameSize, getMarkerSocketSpec, resolveFrameSize } from '../src/map-engine/catalog.js';
+import {
+  MAX_ELEVATION_TILES,
+  chooseOptimalZoom,
+  computeTileSpan,
+} from '../src/map-engine/elevation.js';
+import {
+  MAX_PREVIEW_GRID,
+  buildMarkerPinsGeometries,
+  buildTier1Preview,
+  buildUnifiedMapMeshes,
+} from '../src/map-engine/meshBuilder.js';
+import { analyzePrintability } from '../src/map-engine/printabilityCheck.js';
+import { assembleMultipolygonRings, buildOverpassQuery } from '../src/map-engine/overpass.js';
+import type { CityData, TerrainGrid, Tier1PreviewResponse } from '../src/map-engine/types.js';
+
+function extractCookie(setCookieHeader: string | string[] | undefined): string {
+  const raw = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
+  if (!raw) return '';
+  return raw.split(';')[0];
+}
+
+const SAMPLE_MAP_PAYLOAD = {
+  bounds: {
+    north: 44.915,
+    south: 44.885,
+    east: 21.438,
+    west: 21.398,
+  },
+  mode: 'city' as const,
+  frameSizeId: '30x30',
+  woodFinishId: 'oak',
+  reliefMaterialId: 'pla-ivory',
+  baseThicknessMm: 3.5,
+  maxReliefHeightMm: 14,
+  exaggeration: 1.4,
+  smoothing: 1,
+  resolution: 120,
+  contourLayers: 8,
+  buildingScale: 1.0,
+  plaqueTitle: 'Bela Crkva Test',
+  plaqueSubtitle: '44.90° N · 21.42° E',
+  layers: {
+    elevation: true,
+    water: true,
+    greenery: true,
+    roads: true,
+    buildings: true,
+  },
+  colorStyle: 'natural' as const,
+  waterCutout: true,
+};
+
+function decodeFloat32Base64(b64: string): Float32Array {
+  const buf = Buffer.from(b64, 'base64');
+  return new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+}
+
+describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export routes', () => {
+  async function setupAppWithUsers(previewRateLimitMax = 20) {
+    const repo = new MemoryAuthRepository();
+    await repo.createUser({
+      email: 'customer@example.com',
+      name: 'Customer',
+      passwordHash: await hashPassword('CustPass123!'),
+      role: 'CUSTOMER',
+    });
+    await repo.createUser({
+      email: 'operator@example.com',
+      name: 'Operator',
+      passwordHash: await hashPassword('OpPass123!'),
+      role: 'OPERATOR',
+    });
+    await repo.createUser({
+      email: 'admin@example.com',
+      name: 'Admin',
+      passwordHash: await hashPassword('AdminPass123!'),
+      role: 'ADMIN',
+    });
+
+    const app = await buildApp({
+      authRepo: repo,
+      offlineMapFallback: true,
+      previewRateLimitMax,
+    });
+
+    const login = async (email: string, password: string) => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/login',
+        payload: { email, password },
+      });
+      expect(res.statusCode).toBe(200);
+      return extractCookie(res.headers['set-cookie']);
+    };
+
+    return { app, login };
+  }
+
+  it('caps elevation zoom so wide bboxes never explode back up to z=8 (SIG-035)', () => {
+    const wideBounds = { north: 55, south: 25, east: 40, west: 0 };
+    const zoom = chooseOptimalZoom(wideBounds, 120);
+    const span = computeTileSpan(wideBounds, zoom);
+    expect(zoom).toBeLessThan(5);
+    expect(span.tileCount).toBeLessThanOrEqual(MAX_ELEVATION_TILES);
+  });
+
+  it('rejects unauthenticated preview requests with 401, oversized bboxes with 400, and returns compressed Tier 1 open-shell mesh', async () => {
+    const { app, login } = await setupAppWithUsers();
+
+    const guestRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      payload: SAMPLE_MAP_PAYLOAD,
+    });
+    expect(guestRes.statusCode).toBe(401);
+
+    const customerCookie = await login('customer@example.com', 'CustPass123!');
+
+    // Whole-world bbox rejected with 400 (SIG-035)
+    const oversizedRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie: customerCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        bounds: { north: 85, south: -85, east: 180, west: -180 },
+      },
+    });
+    expect(oversizedRes.statusCode).toBe(400);
+
+    // Valid request with gzip compression (SIG-037)
+    const gzipRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie: customerCookie, 'accept-encoding': 'gzip' },
+      payload: SAMPLE_MAP_PAYLOAD,
+    });
+    expect(gzipRes.statusCode).toBe(200);
+    expect(gzipRes.headers['content-encoding']).toBe('gzip');
+
+    // Uncompressed request to verify Tier 1 open-shell geometry invariants
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie: customerCookie, 'accept-encoding': 'identity' },
+      payload: SAMPLE_MAP_PAYLOAD,
+    });
+    expect(res.statusCode).toBe(200);
+
+    const preview = res.json() as Tier1PreviewResponse;
+    expect(preview.tier).toBe(1);
+    expect(preview.openShell).toBe(true);
+    expect(preview.hasWaterCutout).toBe(true);
+    expect(preview.stats.gridWidth).toBeLessThanOrEqual(MAX_PREVIEW_GRID);
+    expect(preview.stats.gridHeight).toBeLessThanOrEqual(MAX_PREVIEW_GRID);
+
+    const basePos = decodeFloat32Base64(preview.layers.base.positionsBase64);
+    expect(basePos.length).toBeGreaterThan(0);
+    expect(basePos.length % 9).toBe(0);
+
+    let maxAbsXY = 0;
+    let minZ = Infinity;
+    for (let i = 0; i < basePos.length; i += 3) {
+      const absX = Math.abs(basePos[i]);
+      const absY = Math.abs(basePos[i + 1]);
+      const z = basePos[i + 2];
+      if (absX > maxAbsXY) maxAbsXY = absX;
+      if (absY > maxAbsXY) maxAbsXY = absY;
+      if (z < minZ) minZ = z;
+    }
+    expect(maxAbsXY).toBeLessThanOrEqual(0.501);
+    expect(minZ).toBeGreaterThan(0);
+
+    await app.close();
+  });
+
+  it('produces smooth sub-cell Marching Squares shoreline vertices for diagonal water cutouts', () => {
+    const frame = findFrameSize('30x30');
+    expect(frame).toBeDefined();
+
+    const cityData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      buildings: [],
+      roads: [],
+      parks: [],
+      water: [
+        {
+          id: 'diag-lake',
+          polygon: [
+            { x: 0.25, y: 0.5 },
+            { x: 0.5, y: 0.22 },
+            { x: 0.78, y: 0.48 },
+            { x: 0.52, y: 0.77 },
+          ],
+        },
+      ],
+      source: 'osm-overpass',
+    };
+
+    const preview = buildTier1Preview(null, cityData, frame!, {
+      mode: SAMPLE_MAP_PAYLOAD.mode,
+      frameSizeId: SAMPLE_MAP_PAYLOAD.frameSizeId,
+      woodFinishId: SAMPLE_MAP_PAYLOAD.woodFinishId,
+      reliefMaterialId: SAMPLE_MAP_PAYLOAD.reliefMaterialId,
+      baseThicknessMm: SAMPLE_MAP_PAYLOAD.baseThicknessMm,
+      maxReliefHeightMm: SAMPLE_MAP_PAYLOAD.maxReliefHeightMm,
+      exaggeration: SAMPLE_MAP_PAYLOAD.exaggeration,
+      smoothing: SAMPLE_MAP_PAYLOAD.smoothing,
+      resolution: SAMPLE_MAP_PAYLOAD.resolution,
+      contourLayers: SAMPLE_MAP_PAYLOAD.contourLayers,
+      buildingScale: SAMPLE_MAP_PAYLOAD.buildingScale,
+      plaqueTitle: SAMPLE_MAP_PAYLOAD.plaqueTitle,
+      plaqueSubtitle: SAMPLE_MAP_PAYLOAD.plaqueSubtitle,
+      layers: {
+        elevation: false,
+        water: true,
+        greenery: false,
+        roads: false,
+        buildings: false,
+      },
+      colorStyle: 'natural',
+      waterCutout: true,
+    });
+
+    expect(preview.hasWaterCutout).toBe(true);
+    expect(preview.waterCutoutCells).toBeGreaterThan(0);
+
+    const cellCols = preview.stats.gridWidth - 1;
+    const cellRows = preview.stats.gridHeight - 1;
+    const basePos = decodeFloat32Base64(preview.layers.base.positionsBase64);
+    expect(basePos.length).toBeGreaterThan(0);
+
+    let maxAbsXY = 0;
+    let minZ = Infinity;
+    let subCellVertices = 0;
+
+    for (let i = 0; i < basePos.length; i += 3) {
+      const x = basePos[i];
+      const y = basePos[i + 1];
+      const z = basePos[i + 2];
+      const absX = Math.abs(x);
+      const absY = Math.abs(y);
+      if (absX > maxAbsXY) maxAbsXY = absX;
+      if (absY > maxAbsXY) maxAbsXY = absY;
+      if (z < minZ) minZ = z;
+
+      // In normalized preview coordinates with square frame, X/Y span [-0.5, +0.5]
+      const gx = (x + 0.5) * cellCols;
+      const gy = (0.5 - y) * cellRows;
+      const distX = Math.abs(gx - Math.round(gx));
+      const distY = Math.abs(gy - Math.round(gy));
+      if (distX > 0.02 || distY > 0.02) {
+        subCellVertices++;
+      }
+    }
+
+    expect(maxAbsXY).toBeLessThanOrEqual(0.501);
+    expect(minZ).toBeGreaterThan(0);
+    expect(subCellVertices).toBeGreaterThan(20);
+  });
+
+  it('requests water multipolygon relation members with out geom; and stitches reversed segments', () => {
+    const bbox = '44.805000,20.425000,44.825000,20.455000';
+    for (const includeBuildings of [true, false]) {
+      const q = buildOverpassQuery(bbox, includeBuildings, includeBuildings);
+      const relBlockIdx = q.indexOf('relation["natural"="water"]');
+      expect(relBlockIdx).toBeGreaterThan(-1);
+      expect(q).toContain('relation["waterway"="riverbank"]');
+      expect(q).toContain('relation["landuse"~"^(reservoir|basin)$"]');
+      expect(q).toContain('man_made"="bridge"');
+      expect(q).toContain('motorway_link');
+      const afterRels = q.slice(relBlockIdx);
+      expect(afterRels).toContain('out geom;');
+      expect(afterRels).not.toContain('out tags geom;');
+      if (includeBuildings) {
+        expect(q).toContain('way["building:part"]');
+        expect(afterRels).toContain('relation["building"]');
+      } else {
+        expect(afterRels).not.toContain('relation["building"]');
+      }
+    }
+
+    const rings = assembleMultipolygonRings([
+      [
+        { x: 0.2, y: 0.2 },
+        { x: 0.8, y: 0.2 },
+      ],
+      [
+        { x: 0.8, y: 0.8 },
+        { x: 0.8, y: 0.2 },
+      ],
+      [
+        { x: 0.2, y: 0.8 },
+        { x: 0.8, y: 0.8 },
+      ],
+      [
+        { x: 0.2, y: 0.8 },
+        { x: 0.2, y: 0.2 },
+      ],
+    ]);
+    expect(rings).toHaveLength(1);
+    expect(rings[0].length).toBeGreaterThanOrEqual(4);
+    for (const pt of rings[0]) {
+      expect(pt.x).toBeGreaterThanOrEqual(0);
+      expect(pt.x).toBeLessThanOrEqual(1);
+      expect(pt.y).toBeGreaterThanOrEqual(0);
+      expect(pt.y).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it('snaps riverside non-bridge roads to the dry bank while keeping implicit and explicit bridges continuous', () => {
+    const frame = findFrameSize('30x30');
+    expect(frame).toBeDefined();
+
+    const cityData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      buildings: [],
+      parks: [],
+      water: [
+        {
+          id: 'test-river',
+          polygon: [
+            { x: 0.46, y: 0.0 },
+            { x: 0.54, y: 0.0 },
+            { x: 0.54, y: 1.0 },
+            { x: 0.46, y: 1.0 },
+          ],
+        },
+      ],
+      roads: [
+        {
+          // Riverside N-S road dipping slightly inside the West river bank (x=0.468 vs edge 0.46)
+          id: 'riverside-road',
+          tier: 'primary',
+          isBridge: false,
+          points: [
+            { x: 0.468, y: 0.15 },
+            { x: 0.468, y: 0.85 },
+          ],
+        },
+        {
+          // Untagged bank-to-bank crossing -> implicit bridge
+          id: 'implicit-bridge',
+          tier: 'primary',
+          isBridge: false,
+          points: [
+            { x: 0.2, y: 0.25 },
+            { x: 0.8, y: 0.25 },
+          ],
+        },
+        {
+          // Explicit OSM bridge=yes crossing
+          id: 'explicit-bridge',
+          tier: 'primary',
+          isBridge: true,
+          points: [
+            { x: 0.2, y: 0.75 },
+            { x: 0.8, y: 0.75 },
+          ],
+        },
+      ],
+      source: 'osm-overpass',
+    };
+
+    const preview = buildTier1Preview(null, cityData, frame!, {
+      mode: SAMPLE_MAP_PAYLOAD.mode,
+      frameSizeId: SAMPLE_MAP_PAYLOAD.frameSizeId,
+      woodFinishId: SAMPLE_MAP_PAYLOAD.woodFinishId,
+      reliefMaterialId: SAMPLE_MAP_PAYLOAD.reliefMaterialId,
+      baseThicknessMm: SAMPLE_MAP_PAYLOAD.baseThicknessMm,
+      maxReliefHeightMm: SAMPLE_MAP_PAYLOAD.maxReliefHeightMm,
+      exaggeration: SAMPLE_MAP_PAYLOAD.exaggeration,
+      smoothing: SAMPLE_MAP_PAYLOAD.smoothing,
+      resolution: SAMPLE_MAP_PAYLOAD.resolution,
+      contourLayers: SAMPLE_MAP_PAYLOAD.contourLayers,
+      buildingScale: SAMPLE_MAP_PAYLOAD.buildingScale,
+      plaqueTitle: SAMPLE_MAP_PAYLOAD.plaqueTitle,
+      plaqueSubtitle: SAMPLE_MAP_PAYLOAD.plaqueSubtitle,
+      layers: {
+        elevation: false,
+        water: true,
+        greenery: false,
+        roads: true,
+        buildings: false,
+      },
+      colorStyle: 'natural',
+      waterCutout: true,
+    });
+
+    const roadPos = decodeFloat32Base64(preview.layers.roads.positionsBase64);
+    expect(roadPos.length).toBeGreaterThan(0);
+
+    let riversideInWater = 0;
+    let riversideUpper = 0;
+    let riversideLower = 0;
+    let riversideMaxCenterX = -Infinity;
+    let implicitBridgeInWater = 0;
+    let explicitBridgeInWater = 0;
+
+    for (let i = 0; i < roadPos.length; i += 9) {
+      const xs = [roadPos[i], roadPos[i + 3], roadPos[i + 6]];
+      const ys = [roadPos[i + 1], roadPos[i + 4], roadPos[i + 7]];
+      const minX = Math.min(...xs);
+      const maxX = Math.max(...xs);
+      const avgX = (xs[0] + xs[1] + xs[2]) / 3;
+      const avgY = (ys[0] + ys[1] + ys[2]) / 3;
+      const overlapsRiverInterior = maxX > -0.025 && minX < 0.025;
+
+      if (avgY > 0.23 && avgY < 0.27) {
+        if (overlapsRiverInterior) implicitBridgeInWater++;
+      } else if (avgY < -0.23 && avgY > -0.27) {
+        if (overlapsRiverInterior) explicitBridgeInWater++;
+      } else {
+        // Strictly the riverside N-S road
+        if (Math.abs(avgY) < 0.18) {
+          if (overlapsRiverInterior) riversideInWater++;
+          if (avgX > riversideMaxCenterX) riversideMaxCenterX = avgX;
+        }
+        if (avgY > 0.3) riversideUpper++;
+        if (avgY < -0.3) riversideLower++;
+      }
+    }
+
+    expect(riversideInWater).toBe(0);
+    expect(riversideMaxCenterX).toBeLessThan(-0.04);
+    expect(riversideUpper).toBeGreaterThan(0);
+    expect(riversideLower).toBeGreaterThan(0);
+    expect(implicitBridgeInWater).toBeGreaterThan(0);
+    expect(explicitBridgeInWater).toBeGreaterThan(0);
+  });
+
+  it('includes 3D-printable POI icon markers in Tier 1 preview, STL, SVG, and JSON exports (SIG-007)', async () => {
+    const { app, login } = await setupAppWithUsers();
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+    const markerPayload = {
+      ...SAMPLE_MAP_PAYLOAD,
+      markers: [
+        {
+          id: 'm-home',
+          icon: 'home' as const,
+          lat: 44.9,
+          lng: 21.418,
+          color: '#c83e37',
+          sizeMm: 14,
+          heightMm: 4.5,
+          label: 'Home',
+        },
+        {
+          id: 'm-heart',
+          icon: 'heart' as const,
+          lat: 44.896,
+          lng: 21.41,
+          color: '#d97706',
+          sizeMm: 12,
+          heightMm: 4,
+        },
+      ],
+    };
+
+    const prevRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie: adminCookie, 'accept-encoding': 'identity' },
+      payload: markerPayload,
+    });
+    expect(prevRes.statusCode).toBe(200);
+    const preview = prevRes.json() as Tier1PreviewResponse;
+    expect(preview.layers.markers.vertexCount).toBeGreaterThan(0);
+    expect(preview.layers.markers.colorsBase64).toBeTruthy();
+
+    const markerPos = decodeFloat32Base64(preview.layers.markers.positionsBase64);
+    let minZ = Infinity;
+    for (let i = 2; i < markerPos.length; i += 3) {
+      if (markerPos[i] < minZ) minZ = markerPos[i];
+    }
+    expect(minZ).toBeGreaterThan(0);
+
+    const svgRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: { ...markerPayload, format: 'svg' },
+    });
+    expect(svgRes.statusCode).toBe(200);
+    expect(svgRes.body).toContain('<g id="layer-markers"');
+    expect(svgRes.body).toContain('data-icon="home"');
+    expect(svgRes.body).toContain('data-icon="heart"');
+
+    const jsonRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: { ...markerPayload, format: 'json' },
+    });
+    expect(jsonRes.statusCode).toBe(200);
+    const spec = jsonRes.json() as { markers: Array<{ icon: string; insideBounds: boolean }> };
+    expect(spec.markers).toHaveLength(2);
+    expect(spec.markers.every((m) => m.insideBounds)).toBe(true);
+
+    await app.close();
+  });
+
+  it('proxies place search via GET /api/v1/maps/search with caching (SIG-030)', async () => {
+    const app = await buildApp({
+      authRepo: new MemoryAuthRepository(),
+      offlineMapFallback: true,
+    });
+
+    const bad = await app.inject({ method: 'GET', url: '/api/v1/maps/search?q=a' });
+    expect(bad.statusCode).toBe(400);
+
+    const first = await app.inject({ method: 'GET', url: '/api/v1/maps/search?q=Belgrade' });
+    expect(first.statusCode).toBe(200);
+    expect((first.json() as { results: unknown[]; cached: boolean }).results.length).toBeGreaterThan(0);
+
+    const second = await app.inject({ method: 'GET', url: '/api/v1/maps/search?q=belgrade' });
+    expect(second.statusCode).toBe(200);
+    expect((second.json() as { cached: boolean }).cached).toBe(true);
+
+    await app.close();
+  });
+
+  it('rate-limits preview endpoint per user with 429', async () => {
+    const { app, login } = await setupAppWithUsers(2);
+    const cookie = await login('customer@example.com', 'CustPass123!');
+
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/maps/preview',
+          headers: { cookie },
+          payload: SAMPLE_MAP_PAYLOAD,
+        })
+      ).statusCode
+    ).toBe(200);
+
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/maps/preview',
+          headers: { cookie },
+          payload: SAMPLE_MAP_PAYLOAD,
+        })
+      ).statusCode
+    ).toBe(200);
+
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/maps/preview',
+          headers: { cookie },
+          payload: SAMPLE_MAP_PAYLOAD,
+        })
+      ).statusCode
+    ).toBe(429);
+
+    await app.close();
+  });
+
+  it('gates admin export to OPERATOR/ADMIN and produces valid STL, 16-bit PNG, SVG, and JSON', async () => {
+    const { app, login } = await setupAppWithUsers();
+
+    // Guest -> 401
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/admin/maps/export',
+          payload: { ...SAMPLE_MAP_PAYLOAD, format: 'stl' },
+        })
+      ).statusCode
+    ).toBe(401);
+
+    // Customer -> 403
+    const custCookie = await login('customer@example.com', 'CustPass123!');
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/admin/maps/export',
+          headers: { cookie: custCookie },
+          payload: { ...SAMPLE_MAP_PAYLOAD, format: 'stl' },
+        })
+      ).statusCode
+    ).toBe(403);
+
+    // Operator -> 200 STL
+    const opCookie = await login('operator@example.com', 'OpPass123!');
+    const stlRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: opCookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, format: 'stl' },
+    });
+    expect(stlRes.statusCode).toBe(200);
+    const stlBuf = stlRes.rawPayload;
+    expect(stlBuf.length).toBeGreaterThan(84);
+    const triCount = stlBuf.readUInt32LE(80);
+    expect(triCount).toBeGreaterThan(0);
+    expect(stlBuf.length).toBe(84 + triCount * 50);
+
+    // Admin -> 200 16-bit grayscale PNG
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+    const pngRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, format: 'png' },
+    });
+    expect(pngRes.statusCode).toBe(200);
+    const pngBuf = pngRes.rawPayload;
+    expect(Array.from(pngBuf.subarray(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+    expect(pngBuf.subarray(12, 16).toString('ascii')).toBe('IHDR');
+    expect(pngBuf[24]).toBe(16);
+    expect(pngBuf[25]).toBe(0);
+
+    // Admin -> 200 SVG with mm dimensions & #water-cutout
+    const svgRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, format: 'svg' },
+    });
+    expect(svgRes.statusCode).toBe(200);
+    expect(svgRes.body).toContain('width="240mm"');
+    expect(svgRes.body).toContain('<g id="water-cutout"');
+
+    // Admin -> 200 JSON job spec
+    const jsonRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, format: 'json' },
+    });
+    expect(jsonRes.statusCode).toBe(200);
+    const spec = jsonRes.json() as { woodFrameCutListMm: { rabbetClearanceMm: number } };
+    expect(spec.woodFrameCutListMm.rabbetClearanceMm).toBe(0.5);
+
+    await app.close();
+  });
+
+  it('grounds all non-bridge STL layers to Z=0, skips waterfront floating structures, and isolates bridge overhangs', () => {
+    const frame = findFrameSize('30x30')!;
+    const gridW = 24;
+    const gridH = 24;
+    const heights = new Float32Array(gridW * gridH);
+    for (let r = 0; r < gridH; r++) {
+      for (let c = 0; c < gridW; c++) {
+        heights[r * gridW + c] = 100 + c * 6 + r * 3;
+      }
+    }
+    const slopedGrid: TerrainGrid = {
+      width: gridW,
+      height: gridH,
+      elevations: heights,
+      minElevationM: 100,
+      maxElevationM: 310,
+      source: 'terrarium',
+    };
+
+    const cityData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      water: [
+        {
+          id: 'river-cut',
+          polygon: [
+            { x: 0.44, y: 0.0 },
+            { x: 0.56, y: 0.0 },
+            { x: 0.56, y: 1.0 },
+            { x: 0.44, y: 1.0 },
+          ],
+        },
+      ],
+      parks: [
+        {
+          id: 'land-park',
+          polygon: [
+            { x: 0.1, y: 0.1 },
+            { x: 0.25, y: 0.1 },
+            { x: 0.25, y: 0.25 },
+            { x: 0.1, y: 0.25 },
+          ],
+        },
+        {
+          id: 'water-park',
+          polygon: [
+            { x: 0.47, y: 0.3 },
+            { x: 0.53, y: 0.3 },
+            { x: 0.53, y: 0.4 },
+            { x: 0.47, y: 0.4 },
+          ],
+        },
+      ],
+      buildings: [
+        {
+          id: 'land-building',
+          heightMeters: 18,
+          polygon: [
+            { x: 0.15, y: 0.55 },
+            { x: 0.25, y: 0.55 },
+            { x: 0.25, y: 0.65 },
+            { x: 0.15, y: 0.65 },
+          ],
+        },
+        {
+          id: 'floating-pier-building',
+          heightMeters: 10,
+          polygon: [
+            { x: 0.47, y: 0.6 },
+            { x: 0.53, y: 0.6 },
+            { x: 0.53, y: 0.68 },
+            { x: 0.47, y: 0.68 },
+          ],
+        },
+      ],
+      roads: [
+        {
+          id: 'riverside-road',
+          tier: 'primary',
+          isBridge: false,
+          points: [
+            { x: 0.445, y: 0.12 },
+            { x: 0.445, y: 0.88 },
+          ],
+        },
+        {
+          id: 'explicit-bridge',
+          tier: 'primary',
+          isBridge: true,
+          points: [
+            { x: 0.25, y: 0.5 },
+            { x: 0.75, y: 0.5 },
+          ],
+        },
+      ],
+      source: 'osm-overpass',
+    };
+
+    const baseSettings = {
+      mode: 'city' as const,
+      frameSizeId: '30x30',
+      woodFinishId: 'oak',
+      reliefMaterialId: 'pla-ivory',
+      baseThicknessMm: 3.5,
+      maxReliefHeightMm: 14,
+      exaggeration: 1.4,
+      smoothing: 1,
+      resolution: 48,
+      contourLayers: 8,
+      buildingScale: 1.0,
+      plaqueTitle: 'Printability Test',
+      plaqueSubtitle: '',
+      layers: {
+        elevation: true,
+        water: true,
+        greenery: true,
+        roads: true,
+        buildings: true,
+      },
+      colorStyle: 'natural' as const,
+      markers: [
+        {
+          id: 'm1',
+          icon: 'star' as const,
+          lat: 44.9,
+          lng: 21.408,
+          color: '#c83e37',
+          sizeMm: 12,
+          heightMm: 4,
+        },
+      ],
+    };
+
+    // With water cutout: non-bridge layers grounded, bridge spans reported separately
+    const builtCutout = buildUnifiedMapMeshes(
+      slopedGrid,
+      cityData,
+      frame,
+      { ...baseSettings, waterCutout: true },
+      SAMPLE_MAP_PAYLOAD.bounds
+    );
+    try {
+      const report = analyzePrintability(builtCutout);
+      expect(report.minZMm).toBe(0);
+      expect(report.nonBridgeOverhangTriangles).toBe(0);
+      expect(report.isSupportFreeNonBridge).toBe(true);
+      expect(report.bridgeOverhangTriangles).toBeGreaterThan(0);
+      expect(report.hasBridgeSpansOverCutout).toBe(true);
+
+      // Verify waterfront building centroid inside water was skipped
+      const bPos = builtCutout.buildingsGeometry.getAttribute('position');
+      let maxBldgX = -Infinity;
+      for (let i = 0; i < bPos.count; i++) {
+        const x = bPos.getX(i);
+        if (x > maxBldgX) maxBldgX = x;
+      }
+      // Land building ends at x=0.25 -> (0.25 - 0.5) * 240 = -60 mm
+      expect(maxBldgX).toBeLessThan(-55);
+    } finally {
+      builtCutout.allExportGeometries.forEach((g) => g.dispose());
+    }
+
+    // Without water cutout: completely support-free (even bridges grounded to Z=0)
+    const builtSolid = buildUnifiedMapMeshes(
+      slopedGrid,
+      cityData,
+      frame,
+      { ...baseSettings, waterCutout: false },
+      SAMPLE_MAP_PAYLOAD.bounds
+    );
+    try {
+      const report = analyzePrintability(builtSolid);
+      expect(report.minZMm).toBe(0);
+      expect(report.nonBridgeOverhangTriangles).toBe(0);
+      expect(report.bridgeOverhangTriangles).toBe(0);
+      expect(report.hasBridgeSpansOverCutout).toBe(false);
+      expect(report.isSupportFreeNonBridge).toBe(true);
+    } finally {
+      builtSolid.allExportGeometries.forEach((g) => g.dispose());
+    }
+  });
+
+  it('grounds non-bridge lake causeway roads to Z=0 with zero bridge overhangs when no explicit bridges exist', () => {
+    const frame = findFrameSize('30x30')!;
+    const causewayCity: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      water: [
+        {
+          id: 'west-lake',
+          polygon: [
+            { x: 0.2, y: 0.2 },
+            { x: 0.48, y: 0.2 },
+            { x: 0.48, y: 0.8 },
+            { x: 0.2, y: 0.8 },
+          ],
+        },
+        {
+          id: 'east-lake',
+          polygon: [
+            { x: 0.52, y: 0.2 },
+            { x: 0.8, y: 0.2 },
+            { x: 0.8, y: 0.8 },
+            { x: 0.52, y: 0.8 },
+          ],
+        },
+      ],
+      parks: [],
+      buildings: [],
+      roads: [
+        {
+          id: 'causeway-road',
+          tier: 'residential',
+          isBridge: false,
+          points: [
+            { x: 0.485, y: 0.1 },
+            { x: 0.495, y: 0.35 },
+            { x: 0.505, y: 0.65 },
+            { x: 0.515, y: 0.9 },
+          ],
+        },
+      ],
+      source: 'osm-overpass',
+    };
+
+    const built = buildUnifiedMapMeshes(
+      null,
+      causewayCity,
+      frame,
+      {
+        mode: 'city',
+        frameSizeId: '30x30',
+        woodFinishId: 'oak',
+        reliefMaterialId: 'pla-ivory',
+        baseThicknessMm: 3.5,
+        maxReliefHeightMm: 14,
+        exaggeration: 1.4,
+        smoothing: 1,
+        resolution: 64,
+        contourLayers: 8,
+        buildingScale: 1.0,
+        plaqueTitle: 'Causeway Test',
+        plaqueSubtitle: '',
+        layers: {
+          elevation: false,
+          water: true,
+          greenery: false,
+          roads: true,
+          buildings: false,
+        },
+        colorStyle: 'natural',
+        waterCutout: true,
+      },
+      SAMPLE_MAP_PAYLOAD.bounds
+    );
+    try {
+      const report = analyzePrintability(built);
+      expect(report.minZMm).toBe(0);
+      expect(report.nonBridgeOverhangTriangles).toBe(0);
+      expect(report.bridgeOverhangTriangles).toBe(0);
+      expect(report.hasBridgeSpansOverCutout).toBe(false);
+      expect(report.isSupportFreeNonBridge).toBe(true);
+    } finally {
+      built.allExportGeometries.forEach((g) => g.dispose());
+    }
+  });
+
+  it('gates POST /api/v1/admin/maps/printability to OPERATOR/ADMIN', async () => {
+    const { app, login } = await setupAppWithUsers();
+
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/admin/maps/printability',
+          payload: SAMPLE_MAP_PAYLOAD,
+        })
+      ).statusCode
+    ).toBe(401);
+
+    const custCookie = await login('customer@example.com', 'CustPass123!');
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/admin/maps/printability',
+          headers: { cookie: custCookie },
+          payload: SAMPLE_MAP_PAYLOAD,
+        })
+      ).statusCode
+    ).toBe(403);
+
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/printability',
+      headers: { cookie: adminCookie },
+      payload: SAMPLE_MAP_PAYLOAD,
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      printability: {
+        isSupportFreeNonBridge: boolean;
+        minZMm: number;
+        nonBridgeOverhangTriangles: number;
+        totalTriangles: number;
+      };
+    };
+    expect(body.printability.totalTriangles).toBeGreaterThan(0);
+    expect(body.printability.minZMm).toBe(0);
+    expect(body.printability.nonBridgeOverhangTriangles).toBe(0);
+    expect(body.printability.isSupportFreeNonBridge).toBe(true);
+
+    await app.close();
+  });
+
+  it('cuts crisp negative pin sockets into base STL with 0 non-bridge overhangs and scales Small/Large pegs', () => {
+    const bounds = SAMPLE_MAP_PAYLOAD.bounds;
+    const marker = {
+      id: 'm-sock',
+      icon: 'home' as const,
+      lat: (bounds.north + bounds.south) / 2,
+      lng: (bounds.east + bounds.west) / 2,
+      color: '#c83e37',
+      sizeMm: 14,
+      heightMm: 4.5,
+    };
+
+    for (const [frameId, expectedHoleMm] of [
+      ['30x30', 3.35],
+      ['54x54', 4.35],
+    ] as const) {
+      const frame = resolveFrameSize(frameId)!;
+      expect(getMarkerSocketSpec(frame).holeDiameterMm).toBe(expectedHoleMm);
+
+      const built = buildUnifiedMapMeshes(
+        null,
+        null,
+        frame,
+        {
+          mode: 'city',
+          frameSizeId: frameId,
+          woodFinishId: 'oak',
+          reliefMaterialId: 'pla-ivory',
+          baseThicknessMm: 3.5,
+          maxReliefHeightMm: 14,
+          exaggeration: 1.4,
+          smoothing: 1,
+          resolution: 64,
+          contourLayers: 8,
+          buildingScale: 1.0,
+          plaqueTitle: 'Socket Test',
+          plaqueSubtitle: '',
+          layers: {
+            elevation: false,
+            water: false,
+            greenery: false,
+            roads: false,
+            buildings: false,
+          },
+          colorStyle: 'natural',
+          waterCutout: false,
+          markerMount: 'socket',
+          markers: [marker],
+        },
+        bounds
+      );
+      try {
+        expect(built.markersGeometry.getAttribute('position').count).toBe(0);
+        const report = analyzePrintability(built);
+        expect(report.minZMm).toBe(0);
+        expect(report.nonBridgeOverhangTriangles).toBe(0);
+        expect(report.isSupportFreeNonBridge).toBe(true);
+
+        // Verify exact 16-sided circle vertices at radius = expectedHoleMm / 2 around (0, 0)
+        const expectedR = expectedHoleMm / 2;
+        const pos = built.baseGeometry.getAttribute('position');
+        let ringVerts = 0;
+        for (let i = 0; i < pos.count; i++) {
+          const r = Math.hypot(pos.getX(i), pos.getY(i));
+          if (Math.abs(r - expectedR) < 0.05) ringVerts++;
+        }
+        expect(ringVerts).toBeGreaterThanOrEqual(16);
+      } finally {
+        built.allExportGeometries.forEach((g) => g.dispose());
+      }
+    }
+  });
+
+  it('exports support-free upside-down Pins STL and rejects empty markers', async () => {
+    const { app, login } = await setupAppWithUsers();
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+
+    const emptyRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, markers: [], format: 'pins-stl' },
+    });
+    expect(emptyRes.statusCode).toBe(400);
+
+    const markerPayload = {
+      ...SAMPLE_MAP_PAYLOAD,
+      markers: [
+        {
+          id: 'm1',
+          icon: 'flag' as const,
+          lat: 44.9,
+          lng: 21.418,
+          color: '#c83e37',
+          sizeMm: 14,
+          heightMm: 4.5,
+        },
+        {
+          id: 'm2',
+          icon: 'star' as const,
+          lat: 44.895,
+          lng: 21.41,
+          color: '#eab308',
+          sizeMm: 12,
+          heightMm: 4.0,
+        },
+      ],
+    };
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: { ...markerPayload, format: 'pins-stl' },
+    });
+    expect(res.statusCode).toBe(200);
+    const stlBuf = res.rawPayload;
+    expect(stlBuf.length).toBeGreaterThan(84);
+    const triCount = stlBuf.readUInt32LE(80);
+    expect(stlBuf.length).toBe(84 + triCount * 50);
+
+    // Check zero downward overhangs above Z=0 on pin geometries
+    const frame = resolveFrameSize('30x30')!;
+    const geoms = buildMarkerPinsGeometries(frame, {
+      ...markerPayload,
+      markerMount: 'socket',
+    });
+    try {
+      let minZ = Infinity;
+      let overhangs = 0;
+      for (const raw of geoms) {
+        const g = raw.index ? raw.toNonIndexed() : raw;
+        const pos = g.getAttribute('position');
+        const arr = pos.array;
+        for (let t = 0; t < Math.floor(pos.count / 3); t++) {
+          const i = t * 9;
+          const [ax, ay, az, bx, by, bz, cx, cy, cz] = arr.slice(i, i + 9);
+          const triMinZ = Math.min(az, bz, cz);
+          if (triMinZ < minZ) minZ = triMinZ;
+          const abx = bx - ax, aby = by - ay, abz = bz - az;
+          const acx = cx - ax, acy = cy - ay, acz = cz - az;
+          const nx = aby * acz - abz * acy;
+          const ny = abz * acx - abx * acz;
+          const nz = abx * acy - aby * acx;
+          const len = Math.hypot(nx, ny, nz);
+          if (len > 1e-4 && nz / len < -0.5 && triMinZ > 0.15) overhangs++;
+        }
+        if (g !== raw) g.dispose();
+      }
+      expect(Math.abs(minZ)).toBeLessThan(0.01);
+      expect(overhangs).toBe(0);
+    } finally {
+      geoms.forEach((g) => g.dispose());
+    }
+
+    await app.close();
+  });
+
+  it('supports custom X2D multi-plate frame sizes up to 8x8 (1920x1920mm insert)', async () => {
+    const custom8x8 = resolveFrameSize('custom', 8, 8)!;
+    expect(custom8x8.innerWidthMm).toBe(1920);
+    expect(custom8x8.innerHeightMm).toBe(1920);
+    expect(custom8x8.outerWidthMm).toBe(2000);
+    expect(custom8x8.outerHeightMm).toBe(2000);
+    expect(getMarkerSocketSpec(custom8x8).tier).toBe('large');
+
+    // Legacy IDs still resolve cleanly
+    expect(resolveFrameSize('30x40')?.id).toBe('54x30');
+    expect(resolveFrameSize('40x50')?.id).toBe('54x54');
+
+    const { app, login } = await setupAppWithUsers();
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+
+    const jsonRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        frameSizeId: 'custom',
+        customPlatesX: 8,
+        customPlatesY: 8,
+        format: 'json',
+      },
+    });
+    expect(jsonRes.statusCode).toBe(200);
+    const spec = jsonRes.json() as {
+      plates: { cols: number; rows: number; tileMm: number };
+      woodFrameCutListMm: { innerInsertWidthMm: number; outerWidthMm: number };
+      markerSocketSpec: { tier: string; holeDiameterMm: number };
+    };
+    expect(spec.plates).toEqual({ cols: 8, rows: 8, tileMm: 240 });
+    expect(spec.woodFrameCutListMm.innerInsertWidthMm).toBe(1920);
+    expect(spec.woodFrameCutListMm.outerWidthMm).toBe(2000);
+    expect(spec.markerSocketSpec).toMatchObject({ tier: 'large', holeDiameterMm: 4.35 });
+
+    await app.close();
+  });
+});

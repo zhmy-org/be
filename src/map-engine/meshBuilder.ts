@@ -1,0 +1,1993 @@
+import * as THREE from 'three';
+import {
+  calculatePriceRsd,
+  findReliefMaterial,
+  findWoodFinish,
+  getMarkerSocketSpec,
+} from './catalog.js';
+import { smoothGrid } from './elevation.js';
+import { getMarkerIconOutline } from './markerIcons.js';
+import type {
+  CityData,
+  FabricationSettings,
+  FrameSize,
+  GeoBounds,
+  NormalizedPoint,
+  TerrainGrid,
+  Tier1PreviewLayer,
+  Tier1PreviewResponse,
+} from './types.js';
+
+export const MAX_PREVIEW_GRID = 112;
+
+export interface UnifiedBuildResult {
+  baseGeometry: THREE.BufferGeometry;
+  waterGeometry: THREE.BufferGeometry;
+  parksGeometry: THREE.BufferGeometry;
+  roadsGeometry: THREE.BufferGeometry;
+  buildingsGeometry: THREE.BufferGeometry;
+  markersGeometry: THREE.BufferGeometry;
+  allExportGeometries: THREE.BufferGeometry[];
+  normalizedHeights: Float32Array;
+  width: number;
+  height: number;
+  triangles: number;
+  totalThicknessMm: number;
+  waterCutoutCells: number;
+}
+
+function mergeNonIndexedGeometries(
+  geometries: THREE.BufferGeometry[]
+): THREE.BufferGeometry {
+  if (geometries.length === 0) {
+    const empty = new THREE.BufferGeometry();
+    empty.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    return empty;
+  }
+
+  const normalized: THREE.BufferGeometry[] = [];
+  let totalFloats = 0;
+
+  for (const g of geometries) {
+    const nonIdx = g.index ? g.toNonIndexed() : g;
+    const pos = nonIdx.getAttribute('position');
+    if (pos && pos.count >= 3) {
+      normalized.push(nonIdx);
+      totalFloats += pos.count * 3;
+    }
+  }
+
+  const mergedPositions = new Float32Array(totalFloats);
+  let offset = 0;
+  for (const g of normalized) {
+    const pos = g.getAttribute('position') as THREE.BufferAttribute;
+    mergedPositions.set(pos.array as Float32Array, offset);
+    offset += pos.count * 3;
+    if (!geometries.includes(g)) {
+      g.dispose();
+    }
+  }
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(mergedPositions, 3));
+  out.computeVertexNormals();
+  return out;
+}
+
+function createPolygonPrism(
+  polygon: NormalizedPoint[],
+  widthMm: number,
+  heightMm: number,
+  zBottom: number,
+  depth: number,
+  holes?: NormalizedPoint[][]
+): THREE.BufferGeometry | null {
+  if (polygon.length < 3 || depth <= 0.05) return null;
+
+  const toCleanVec2 = (ring: NormalizedPoint[]): THREE.Vector2[] => {
+    const out: THREE.Vector2[] = [];
+    for (const p of ring) {
+      const x = (p.x - 0.5) * widthMm;
+      const y = (0.5 - p.y) * heightMm;
+      const prev = out[out.length - 1];
+      if (!prev || Math.hypot(prev.x - x, prev.y - y) > 0.15) {
+        out.push(new THREE.Vector2(x, y));
+      }
+    }
+    if (out.length >= 2 && out[0].distanceTo(out[out.length - 1]) < 0.15) {
+      out.pop();
+    }
+    return out;
+  };
+
+  const pts = toCleanVec2(polygon);
+  if (pts.length < 3) return null;
+
+  let area2 = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    area2 += a.x * b.y - b.x * a.y;
+  }
+  if (Math.abs(area2) < 0.25) return null;
+
+  const shape = new THREE.Shape(pts);
+  if (holes && holes.length > 0) {
+    for (const holeRing of holes) {
+      const holePts = toCleanVec2(holeRing);
+      if (holePts.length >= 3) {
+        shape.holes.push(new THREE.Path(holePts));
+      }
+    }
+  }
+  const geom = new THREE.ExtrudeGeometry(shape, {
+    depth,
+    bevelEnabled: false,
+    curveSegments: 1,
+  });
+  geom.translate(0, 0, zBottom);
+  return geom;
+}
+
+interface PolyBBox {
+  poly: NormalizedPoint[];
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+function toPolyBBox(poly: NormalizedPoint[]): PolyBBox {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of poly) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { poly, minX, maxX, minY, maxY };
+}
+
+function pointInPolyBBox(x: number, y: number, pb: PolyBBox): boolean {
+  if (x < pb.minX || x > pb.maxX || y < pb.minY || y > pb.maxY) return false;
+  const poly = pb.poly;
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x;
+    const yi = poly[i].y;
+    const xj = poly[j].x;
+    const yj = poly[j].y;
+    const intersect =
+      yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function distToSegSq(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-12) {
+    const ex = px - ax;
+    const ey = py - ay;
+    return ex * ex + ey * ey;
+  }
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  const ex = px - (ax + t * dx);
+  const ey = py - (ay + t * dy);
+  return ex * ex + ey * ey;
+}
+
+const ELEV_STOPS: Array<{ t: number; c: THREE.Color }> = [
+  { t: 0.0, c: new THREE.Color('#7aa367') },
+  { t: 0.25, c: new THREE.Color('#5f8c4f') },
+  { t: 0.52, c: new THREE.Color('#8a8659') },
+  { t: 0.72, c: new THREE.Color('#877f76') },
+  { t: 0.87, c: new THREE.Color('#b6b8ba') },
+  { t: 1.0, c: new THREE.Color('#f2f5f8') },
+];
+
+const COLOR_GREENERY = new THREE.Color('#5a8f54');
+const COLOR_URBAN_BASE = new THREE.Color('#d4d3ce');
+
+function sampleHypsometricColor(norm: number, out: THREE.Color): void {
+  const t = Math.max(0, Math.min(1, norm));
+  for (let i = 0; i < ELEV_STOPS.length - 1; i++) {
+    const a = ELEV_STOPS[i];
+    const b = ELEV_STOPS[i + 1];
+    if (t >= a.t && t <= b.t) {
+      const f = (t - a.t) / Math.max(1e-6, b.t - a.t);
+      out.copy(a.c).lerp(b.c, f);
+      return;
+    }
+  }
+  out.copy(ELEV_STOPS[ELEV_STOPS.length - 1].c);
+}
+
+function createSlopedRoadRibbon(
+  points: NormalizedPoint[],
+  widthMm: number,
+  heightMm: number,
+  roadWidthMm: number,
+  sampleZ: (nx: number, ny: number) => number,
+  heightAboveMm: number,
+  sinkBelowMm = 0.5,
+  sampleBotZ?: (nx: number, ny: number) => number,
+  skipSegment?: (ax: number, ay: number, bx: number, by: number) => boolean
+): THREE.BufferGeometry | null {
+  if (points.length < 2) return null;
+  const halfW = roadWidthMm / 2;
+  const segTris: number[] = [];
+
+  const pushTri = (
+    ax: number,
+    ay: number,
+    az: number,
+    bx: number,
+    by: number,
+    bz: number,
+    cx: number,
+    cy: number,
+    cz: number
+  ) => {
+    segTris.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+  };
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[i];
+    const p1 = points[i + 1];
+    const ax = (p0.x - 0.5) * widthMm;
+    const ay = (0.5 - p0.y) * heightMm;
+    const bx = (p1.x - 0.5) * widthMm;
+    const by = (0.5 - p1.y) * heightMm;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.2) continue;
+    if (skipSegment && skipSegment(ax, ay, bx, by)) continue;
+
+    const nx = (-dy / len) * halfW;
+    const ny = (dx / len) * halfW;
+    const ex = (dx / len) * (halfW * 0.35);
+    const ey = (dy / len) * (halfW * 0.35);
+
+    const za = sampleZ(p0.x, p0.y);
+    const zb = sampleZ(p1.x, p1.y);
+    const zaTop = za + heightAboveMm;
+    const zbTop = zb + heightAboveMm;
+    const midX = (p0.x + p1.x) * 0.5;
+    const midY = (p0.y + p1.y) * 0.5;
+    const midBot = sampleBotZ ? sampleBotZ(midX, midY) : -1;
+    const zaBot =
+      sampleBotZ
+        ? midBot > 0
+          ? Math.max(0.25, za - sinkBelowMm)
+          : midBot
+        : Math.max(0.05, za - sinkBelowMm);
+    const zbBot =
+      sampleBotZ
+        ? midBot > 0
+          ? Math.max(0.25, zb - sinkBelowMm)
+          : midBot
+        : Math.max(0.05, zb - sinkBelowMm);
+
+    const aLx = ax - ex + nx;
+    const aLy = ay - ey + ny;
+    const aRx = ax - ex - nx;
+    const aRy = ay - ey - ny;
+    const bLx = bx + ex + nx;
+    const bLy = by + ey + ny;
+    const bRx = bx + ex - nx;
+    const bRy = by + ey - ny;
+
+    pushTri(aLx, aLy, zaTop, aRx, aRy, zaTop, bRx, bRy, zbTop);
+    pushTri(aLx, aLy, zaTop, bRx, bRy, zbTop, bLx, bLy, zbTop);
+    pushTri(aLx, aLy, zaBot, bRx, bRy, zbBot, aRx, aRy, zaBot);
+    pushTri(aLx, aLy, zaBot, bLx, bLy, zbBot, bRx, bRy, zbBot);
+    pushTri(aLx, aLy, zaTop, bLx, bLy, zbTop, bLx, bLy, zbBot);
+    pushTri(aLx, aLy, zaTop, bLx, bLy, zbBot, aLx, aLy, zaBot);
+    pushTri(aRx, aRy, zaTop, aRx, aRy, zaBot, bRx, bRy, zbBot);
+    pushTri(aRx, aRy, zaTop, bRx, bRy, zbBot, bRx, bRy, zbTop);
+    pushTri(aLx, aLy, zaTop, aLx, aLy, zaBot, aRx, aRy, zaBot);
+    pushTri(aLx, aLy, zaTop, aRx, aRy, zaBot, aRx, aRy, zaTop);
+    pushTri(bLx, bLy, zbTop, bRx, bRy, zbBot, bLx, bLy, zbBot);
+    pushTri(bLx, bLy, zbTop, bRx, bRy, zbTop, bRx, bRy, zbBot);
+  }
+
+  if (segTris.length === 0) return null;
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(segTris), 3));
+  geom.computeVertexNormals();
+  return geom;
+}
+
+function downsampleTerrainGrid(grid: TerrainGrid, maxLongestSide: number): TerrainGrid {
+  const longest = Math.max(grid.width, grid.height);
+  if (longest <= maxLongestSide) return grid;
+
+  const scale = maxLongestSide / longest;
+  const targetW = Math.max(16, Math.round(grid.width * scale));
+  const targetH = Math.max(16, Math.round(grid.height * scale));
+  const out = new Float32Array(targetW * targetH);
+  let minE = Infinity;
+  let maxE = -Infinity;
+
+  for (let r = 0; r < targetH; r++) {
+    const sy = (r / (targetH - 1)) * (grid.height - 1);
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(grid.height - 1, y0 + 1);
+    const fy = sy - y0;
+    for (let c = 0; c < targetW; c++) {
+      const sx = (c / (targetW - 1)) * (grid.width - 1);
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(grid.width - 1, x0 + 1);
+      const fx = sx - x0;
+
+      const v00 = grid.elevations[y0 * grid.width + x0];
+      const v10 = grid.elevations[y0 * grid.width + x1];
+      const v01 = grid.elevations[y1 * grid.width + x0];
+      const v11 = grid.elevations[y1 * grid.width + x1];
+      const v =
+        v00 * (1 - fx) * (1 - fy) +
+        v10 * fx * (1 - fy) +
+        v01 * (1 - fx) * fy +
+        v11 * fx * fy;
+      out[r * targetW + c] = v;
+      if (v < minE) minE = v;
+      if (v > maxE) maxE = v;
+    }
+  }
+
+  return {
+    width: targetW,
+    height: targetH,
+    elevations: out,
+    minElevation: minE,
+    maxElevation: maxE,
+    bounds: grid.bounds,
+    source: grid.source,
+  };
+}
+
+function buildUnifiedInternal(
+  terrainGrid: TerrainGrid | null,
+  cityData: CityData | null,
+  frame: FrameSize,
+  settings: FabricationSettings,
+  openShell: boolean,
+  bounds?: GeoBounds
+): UnifiedBuildResult {
+  const widthMm = frame.innerWidthMm;
+  const heightMm = frame.innerHeightMm;
+  const baseMm = settings.baseThicknessMm;
+  const hasElevation = Boolean(settings.layers.elevation && terrainGrid);
+
+  const maxGrid = openShell ? MAX_PREVIEW_GRID : 120;
+  const effectiveGrid =
+    hasElevation && terrainGrid
+      ? openShell
+        ? downsampleTerrainGrid(terrainGrid, MAX_PREVIEW_GRID)
+        : terrainGrid
+      : null;
+
+  const cols = effectiveGrid ? effectiveGrid.width : maxGrid;
+  const rows = effectiveGrid
+    ? effectiveGrid.height
+    : Math.max(32, Math.round(maxGrid * (heightMm / widthMm)));
+
+  const normalizedHeights = new Float32Array(cols * rows);
+  const heightsZ = new Float32Array(cols * rows);
+  let elevSpanM = 0;
+  let actualMaxZ = baseMm;
+
+  if (effectiveGrid) {
+    const smoothed =
+      settings.smoothing > 0
+        ? smoothGrid(effectiveGrid.elevations, cols, rows, settings.smoothing)
+        : effectiveGrid.elevations;
+
+    let minE = Infinity;
+    let maxE = -Infinity;
+    for (let i = 0; i < smoothed.length; i++) {
+      const v = smoothed[i];
+      if (v < minE) minE = v;
+      if (v > maxE) maxE = v;
+    }
+    elevSpanM = Math.max(0, maxE - minE);
+    const span = Math.max(1, elevSpanM);
+
+    const reliefScale = settings.layers.buildings
+      ? Math.min(1, Math.max(0.22, elevSpanM / 120))
+      : 1;
+    const effectiveMaxReliefMm = settings.maxReliefHeightMm * reliefScale;
+
+    for (let i = 0; i < smoothed.length; i++) {
+      const rawNorm = (smoothed[i] - minE) / span;
+      const exag = Math.min(
+        1,
+        Math.pow(rawNorm, 1 / Math.max(0.5, Math.sqrt(settings.exaggeration))) *
+          (0.72 + 0.28 * Math.min(1, settings.exaggeration / 2.2))
+      );
+      const clamped = Math.max(
+        0,
+        Math.min(1, settings.exaggeration === 1 ? rawNorm : exag)
+      );
+      normalizedHeights[i] = clamped;
+      const z = baseMm + clamped * effectiveMaxReliefMm;
+      heightsZ[i] = z;
+      if (z > actualMaxZ) actualMaxZ = z;
+    }
+  } else {
+    heightsZ.fill(baseMm);
+    normalizedHeights.fill(0);
+  }
+
+  const sampleZ = (nx: number, ny: number): number => {
+    const cx = Math.max(0, Math.min(1, nx)) * (cols - 1);
+    const cy = Math.max(0, Math.min(1, ny)) * (rows - 1);
+    const x0 = Math.floor(cx);
+    const y0 = Math.floor(cy);
+    const x1 = Math.min(cols - 1, x0 + 1);
+    const y1 = Math.min(rows - 1, y0 + 1);
+    const fx = cx - x0;
+    const fy = cy - y0;
+    const z00 = heightsZ[y0 * cols + x0];
+    const z10 = heightsZ[y0 * cols + x1];
+    const z01 = heightsZ[y1 * cols + x0];
+    const z11 = heightsZ[y1 * cols + x1];
+    return (
+      z00 * (1 - fx) * (1 - fy) +
+      z10 * fx * (1 - fy) +
+      z01 * (1 - fx) * fy +
+      z11 * fx * fy
+    );
+  };
+
+  const cellCols = cols - 1;
+  const cellRows = rows - 1;
+  const waterVertSdf = new Float32Array(cols * rows);
+  waterVertSdf.fill(1);
+  let waterCutoutCells = 0;
+
+  const minDistSqToRing = (x: number, y: number, ring: NormalizedPoint[]): number => {
+    let best = Infinity;
+    const len = ring.length;
+    for (let i = 0; i < len; i++) {
+      const a = ring[i];
+      const b = ring[(i + 1) % len];
+      const dSq = distToSegSq(x, y, a.x, a.y, b.x, b.y);
+      if (dSq < best) best = dSq;
+    }
+    return best;
+  };
+
+  if (settings.layers.water && settings.waterCutout && cityData) {
+    const waterBoxes = cityData.water.map((w) => ({
+      outer: toPolyBBox(w.polygon),
+      holes: (w.holes ?? []).map(toPolyBBox),
+    }));
+    const minCell = Math.max(1 / cellCols, 1 / cellRows) * 0.62;
+    const lineSegs = (cityData.waterLines ?? []).flatMap((wl) => {
+      const r = Math.max(
+        minCell,
+        wl.tier === 'river' ? 0.0085 : wl.tier === 'canal' ? 0.0065 : 0.005
+      );
+      const rSq = r * r;
+      const out: Array<{
+        ax: number;
+        ay: number;
+        bx: number;
+        by: number;
+        minX: number;
+        maxX: number;
+        minY: number;
+        maxY: number;
+        r: number;
+        rSq: number;
+      }> = [];
+      for (let i = 0; i < wl.points.length - 1; i++) {
+        const a = wl.points[i];
+        const b = wl.points[i + 1];
+        out.push({
+          ax: a.x,
+          ay: a.y,
+          bx: b.x,
+          by: b.y,
+          minX: Math.min(a.x, b.x) - r,
+          maxX: Math.max(a.x, b.x) + r,
+          minY: Math.min(a.y, b.y) - r,
+          maxY: Math.max(a.y, b.y) + r,
+          r,
+          rSq,
+        });
+      }
+      return out;
+    });
+
+    if (waterBoxes.length > 0 || lineSegs.length > 0) {
+      const inWater = new Uint8Array(cols * rows);
+      for (let r = 0; r < rows; r++) {
+        const ny = r / cellRows;
+        for (let c = 0; c < cols; c++) {
+          const nx = c / cellCols;
+          const idx = r * cols + c;
+          let hit = false;
+          for (let i = 0; i < waterBoxes.length; i++) {
+            const wb = waterBoxes[i];
+            if (pointInPolyBBox(nx, ny, wb.outer)) {
+              let inHole = false;
+              for (let h = 0; h < wb.holes.length; h++) {
+                if (pointInPolyBBox(nx, ny, wb.holes[h])) {
+                  inHole = true;
+                  break;
+                }
+              }
+              if (!inHole) {
+                hit = true;
+                break;
+              }
+            }
+          }
+          if (!hit) {
+            for (let i = 0; i < lineSegs.length; i++) {
+              const s = lineSegs[i];
+              if (
+                nx >= s.minX &&
+                nx <= s.maxX &&
+                ny >= s.minY &&
+                ny <= s.maxY &&
+                distToSegSq(nx, ny, s.ax, s.ay, s.bx, s.by) <= s.rSq
+              ) {
+                hit = true;
+                break;
+              }
+            }
+          }
+          if (hit) {
+            inWater[idx] = 1;
+            normalizedHeights[idx] = 0;
+          }
+        }
+      }
+
+      const isBoundaryVert = new Uint8Array(cols * rows);
+      for (let r = 0; r < cellRows; r++) {
+        for (let c = 0; c < cellCols; c++) {
+          const tl = r * cols + c;
+          const tr = tl + 1;
+          const bl = tl + cols;
+          const br = bl + 1;
+          const sum = inWater[tl] + inWater[tr] + inWater[bl] + inWater[br];
+          if (sum !== 0 && sum !== 4) {
+            isBoundaryVert[tl] = 1;
+            isBoundaryVert[tr] = 1;
+            isBoundaryVert[bl] = 1;
+            isBoundaryVert[br] = 1;
+          }
+        }
+      }
+
+      // Dilate by 1 ring so exact SDF & outward shoreline gradients remain smooth 2–3 cells from shore
+      const isNearShore = new Uint8Array(isBoundaryVert);
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const idx = r * cols + c;
+          if (!isBoundaryVert[idx]) continue;
+          if (r > 0) isNearShore[idx - cols] = 1;
+          if (r + 1 < rows) isNearShore[idx + cols] = 1;
+          if (c > 0) isNearShore[idx - 1] = 1;
+          if (c + 1 < cols) isNearShore[idx + 1] = 1;
+        }
+      }
+
+      const searchPad = 3.0 * Math.max(1 / cellCols, 1 / cellRows);
+      for (let r = 0; r < rows; r++) {
+        const ny = r / cellRows;
+        for (let c = 0; c < cols; c++) {
+          const idx = r * cols + c;
+          if (!isNearShore[idx]) {
+            waterVertSdf[idx] = inWater[idx] ? -searchPad : searchPad;
+            continue;
+          }
+          const nx = c / cellCols;
+          if (inWater[idx] === 1) {
+            let minSdf = Infinity;
+            for (let i = 0; i < waterBoxes.length; i++) {
+              const wb = waterBoxes[i];
+              if (!pointInPolyBBox(nx, ny, wb.outer)) continue;
+              let inHole = false;
+              for (let h = 0; h < wb.holes.length; h++) {
+                if (pointInPolyBBox(nx, ny, wb.holes[h])) {
+                  inHole = true;
+                  break;
+                }
+              }
+              if (inHole) continue;
+              let dSq = minDistSqToRing(nx, ny, wb.outer.poly);
+              for (let h = 0; h < wb.holes.length; h++) {
+                const hdSq = minDistSqToRing(nx, ny, wb.holes[h].poly);
+                if (hdSq < dSq) dSq = hdSq;
+              }
+              const sdf = -Math.sqrt(dSq);
+              if (sdf < minSdf) minSdf = sdf;
+            }
+            for (let i = 0; i < lineSegs.length; i++) {
+              const s = lineSegs[i];
+              if (nx < s.minX || nx > s.maxX || ny < s.minY || ny > s.maxY) continue;
+              const dSq = distToSegSq(nx, ny, s.ax, s.ay, s.bx, s.by);
+              if (dSq <= s.rSq) {
+                const sdf = Math.sqrt(dSq) - s.r;
+                if (sdf < minSdf) minSdf = sdf;
+              }
+            }
+            waterVertSdf[idx] = Number.isFinite(minSdf) ? Math.min(-1e-5, minSdf) : -1e-5;
+          } else {
+            let minSdf = searchPad;
+            for (let i = 0; i < waterBoxes.length; i++) {
+              const wb = waterBoxes[i];
+              if (
+                nx < wb.outer.minX - searchPad ||
+                nx > wb.outer.maxX + searchPad ||
+                ny < wb.outer.minY - searchPad ||
+                ny > wb.outer.maxY + searchPad
+              ) {
+                continue;
+              }
+              let dSq = minDistSqToRing(nx, ny, wb.outer.poly);
+              for (let h = 0; h < wb.holes.length; h++) {
+                const hdSq = minDistSqToRing(nx, ny, wb.holes[h].poly);
+                if (hdSq < dSq) dSq = hdSq;
+              }
+              const sdf = Math.sqrt(dSq);
+              if (sdf < minSdf) minSdf = sdf;
+            }
+            for (let i = 0; i < lineSegs.length; i++) {
+              const s = lineSegs[i];
+              if (
+                nx < s.minX - searchPad ||
+                nx > s.maxX + searchPad ||
+                ny < s.minY - searchPad ||
+                ny > s.maxY + searchPad
+              ) {
+                continue;
+              }
+              const dSq = distToSegSq(nx, ny, s.ax, s.ay, s.bx, s.by);
+              const sdf = Math.sqrt(dSq) - s.r;
+              if (sdf < minSdf) minSdf = sdf;
+            }
+            waterVertSdf[idx] = Math.max(1e-5, minSdf);
+          }
+        }
+      }
+    }
+  }
+
+  const sampleWaterSdf = (nx: number, ny: number): number => {
+    const cx = Math.max(0, Math.min(1, nx)) * cellCols;
+    const cy = Math.max(0, Math.min(1, ny)) * cellRows;
+    const x0 = Math.floor(cx);
+    const y0 = Math.floor(cy);
+    const x1 = Math.min(cellCols, x0 + 1);
+    const y1 = Math.min(cellRows, y0 + 1);
+    const fx = cx - x0;
+    const fy = cy - y0;
+    const s00 = waterVertSdf[y0 * cols + x0];
+    const s10 = waterVertSdf[y0 * cols + x1];
+    const s01 = waterVertSdf[y1 * cols + x0];
+    const s11 = waterVertSdf[y1 * cols + x1];
+    return (
+      s00 * (1 - fx) * (1 - fy) +
+      s10 * fx * (1 - fy) +
+      s01 * (1 - fx) * fy +
+      s11 * fx * fy
+    );
+  };
+
+  const sampleWaterGrad = (
+    nx: number,
+    ny: number
+  ): { gx: number; gy: number; mag: number } => {
+    const h = 0.5 / Math.max(cellCols, cellRows);
+    const dx = sampleWaterSdf(nx + h, ny) - sampleWaterSdf(nx - h, ny);
+    const dy = sampleWaterSdf(nx, ny + h) - sampleWaterSdf(nx, ny - h);
+    const mag = Math.hypot(dx, dy);
+    if (mag < 1e-8) return { gx: 0, gy: 0, mag: 0 };
+    return { gx: dx / mag, gy: dy / mag, mag };
+  };
+
+  /**
+   * Option A: keeps roads 100% continuous without chopping.
+   * - Short bank-to-bank crossings (opposite bank normals) stay straight as implicit bridges.
+   * - Riverside segments hugging one bank are nudged smoothly onto dry land along ∇waterVertSdf.
+   */
+  const resolveRoadOverWater = (
+    points: NormalizedPoint[],
+    landMargin: number
+  ): NormalizedPoint[] => {
+    if (points.length < 2) return points;
+    const maxStep = 0.5 / Math.max(cellCols, cellRows);
+
+    let touchesWater = false;
+    for (let i = 0; i < points.length - 1 && !touchesWater; i++) {
+      const p0 = points[i];
+      const p1 = points[i + 1];
+      const n = Math.max(1, Math.ceil(Math.hypot(p1.x - p0.x, p1.y - p0.y) / maxStep));
+      for (let k = 0; k <= n; k++) {
+        const u = k / n;
+        if (
+          sampleWaterSdf(
+            p0.x + (p1.x - p0.x) * u,
+            p0.y + (p1.y - p0.y) * u
+          ) < landMargin
+        ) {
+          touchesWater = true;
+          break;
+        }
+      }
+    }
+    if (!touchesWater) return points;
+
+    // Subdivide only segments that touch water so dry portions stay lightweight
+    const pts: NormalizedPoint[] = [{ x: points[0].x, y: points[0].y }];
+    for (let i = 0; i < points.length - 1; i++) {
+      const p0 = points[i];
+      const p1 = points[i + 1];
+      const n = Math.max(1, Math.ceil(Math.hypot(p1.x - p0.x, p1.y - p0.y) / maxStep));
+      let segWet = false;
+      for (let k = 0; k <= n; k++) {
+        const u = k / n;
+        if (
+          sampleWaterSdf(
+            p0.x + (p1.x - p0.x) * u,
+            p0.y + (p1.y - p0.y) * u
+          ) < landMargin
+        ) {
+          segWet = true;
+          break;
+        }
+      }
+      if (!segWet) {
+        pts.push({ x: p1.x, y: p1.y });
+      } else {
+        for (let k = 1; k <= n; k++) {
+          const u = k / n;
+          pts.push({
+            x: p0.x + (p1.x - p0.x) * u,
+            y: p0.y + (p1.y - p0.y) * u,
+          });
+        }
+      }
+    }
+
+    // Identify maximal contiguous wet runs and resolve each independently
+    let idx = 0;
+    while (idx < pts.length) {
+      if (sampleWaterSdf(pts[idx].x, pts[idx].y) >= landMargin) {
+        idx++;
+        continue;
+      }
+      const startIdx = idx;
+      while (idx + 1 < pts.length && sampleWaterSdf(pts[idx + 1].x, pts[idx + 1].y) < landMargin) {
+        idx++;
+      }
+      const endIdx = idx;
+      idx++;
+
+      const hasEntryBank = startIdx > 0;
+      const hasExitBank = endIdx < pts.length - 1;
+      const entryGrad = sampleWaterGrad(pts[startIdx].x, pts[startIdx].y);
+      const exitGrad = sampleWaterGrad(pts[endIdx].x, pts[endIdx].y);
+
+      const pathStart = Math.max(0, startIdx - 1);
+      const pathEnd = Math.min(pts.length - 1, endIdx + 1);
+      let wetPathLen = 0;
+      for (let k = pathStart; k < pathEnd; k++) {
+        wetPathLen += Math.hypot(pts[k + 1].x - pts[k].x, pts[k + 1].y - pts[k].y);
+      }
+      const chordLen = Math.hypot(
+        pts[pathEnd].x - pts[pathStart].x,
+        pts[pathEnd].y - pts[pathStart].y
+      );
+
+      // Implicit bridge: short straight crossing between two opposite riverbanks
+      const isOppositeBanks =
+        hasEntryBank &&
+        hasExitBank &&
+        entryGrad.mag > 1e-5 &&
+        exitGrad.mag > 1e-5 &&
+        entryGrad.gx * exitGrad.gx + entryGrad.gy * exitGrad.gy < -0.15;
+      if (
+        isOppositeBanks &&
+        wetPathLen <= 0.18 &&
+        chordLen / Math.max(1e-6, wetPathLen) >= 0.7
+      ) {
+        continue;
+      }
+
+      // Bank-hugger snap along outward SDF gradient (keeps consistent bank side)
+      let pushDir: { x: number; y: number } | null = null;
+      if (hasEntryBank && entryGrad.mag > 1e-5) {
+        pushDir = { x: entryGrad.gx, y: entryGrad.gy };
+      } else if (hasExitBank && exitGrad.mag > 1e-5) {
+        pushDir = { x: exitGrad.gx, y: exitGrad.gy };
+      }
+
+      const projectOntoLand = (pt: NormalizedPoint, maxIters: number): NormalizedPoint => {
+        let x = pt.x;
+        let y = pt.y;
+        for (let iter = 0; iter < maxIters; iter++) {
+          const sdf = sampleWaterSdf(x, y);
+          if (sdf >= landMargin) break;
+          const g = sampleWaterGrad(x, y);
+          if (
+            g.mag > 1e-5 &&
+            (!pushDir || g.gx * pushDir.x + g.gy * pushDir.y >= -0.35)
+          ) {
+            if (!pushDir) {
+              pushDir = { x: g.gx, y: g.gy };
+            } else {
+              const bx = 0.35 * pushDir.x + 0.65 * g.gx;
+              const by = 0.35 * pushDir.y + 0.65 * g.gy;
+              const bLen = Math.hypot(bx, by);
+              if (bLen > 1e-6) {
+                pushDir = { x: bx / bLen, y: by / bLen };
+              }
+            }
+          }
+          if (!pushDir) break;
+          const step = Math.min(maxStep * 1.6, Math.max(0.0008, landMargin - sdf + 0.0004));
+          x = Math.max(0.002, Math.min(0.998, x + pushDir.x * step));
+          y = Math.max(0.002, Math.min(0.998, y + pushDir.y * step));
+        }
+        return { x, y };
+      };
+
+      for (let k = startIdx; k <= endIdx; k++) {
+        pts[k] = projectOntoLand(pts[k], 6);
+      }
+
+      // 2 gentle Laplacian smoothing passes across the snapped shoreline arc
+      const sLo = Math.max(1, startIdx - 1);
+      const sHi = Math.min(pts.length - 2, endIdx + 1);
+      for (let pass = 0; pass < 2; pass++) {
+        const snapshot = pts.slice(sLo - 1, sHi + 2);
+        for (let k = sLo; k <= sHi; k++) {
+          const prev = snapshot[k - sLo];
+          const curr = snapshot[k - sLo + 1];
+          const next = snapshot[k - sLo + 2];
+          pts[k] = {
+            x: 0.25 * prev.x + 0.5 * curr.x + 0.25 * next.x,
+            y: 0.25 * prev.y + 0.5 * curr.y + 0.25 * next.y,
+          };
+        }
+      }
+      for (let k = sLo; k <= sHi; k++) {
+        if (sampleWaterSdf(pts[k].x, pts[k].y) < landMargin) {
+          pts[k] = projectOntoLand(pts[k], 2);
+        }
+      }
+    }
+
+    return pts;
+  };
+
+  const greenVertMask = new Uint8Array(cols * rows);
+  if (settings.layers.greenery && cityData && cityData.parks.length > 0) {
+    const parkBoxes = cityData.parks.map((p) => toPolyBBox(p.polygon));
+    for (let r = 0; r < rows; r++) {
+      const ny = r / (rows - 1);
+      for (let c = 0; c < cols; c++) {
+        const nx = c / (cols - 1);
+        for (let i = 0; i < parkBoxes.length; i++) {
+          if (pointInPolyBBox(nx, ny, parkBoxes[i])) {
+            greenVertMask[r * cols + c] = 1;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const vertColorsR = new Float32Array(cols * rows);
+  const vertColorsG = new Float32Array(cols * rows);
+  const vertColorsB = new Float32Array(cols * rows);
+  const tmpColor = new THREE.Color();
+  const urbanBlend =
+    hasElevation && settings.layers.buildings && elevSpanM < 60
+      ? 1 - elevSpanM / 60
+      : 0;
+
+  for (let i = 0; i < cols * rows; i++) {
+    if (greenVertMask[i] === 1) {
+      tmpColor.copy(COLOR_GREENERY);
+    } else if (hasElevation) {
+      sampleHypsometricColor(normalizedHeights[i], tmpColor);
+      if (urbanBlend > 0) {
+        tmpColor.lerp(COLOR_URBAN_BASE, urbanBlend * 0.85);
+      }
+    } else {
+      tmpColor.copy(COLOR_URBAN_BASE);
+    }
+    vertColorsR[i] = tmpColor.r;
+    vertColorsG[i] = tmpColor.g;
+    vertColorsB[i] = tmpColor.b;
+  }
+
+  const getX = (c: number) => (c / cellCols - 0.5) * widthMm;
+  const getY = (r: number) => (0.5 - r / cellRows) * heightMm;
+
+  const posOut: number[] = [];
+  const colOut: number[] = [];
+  const sideColor = new THREE.Color('#cfc9bc');
+  const previewWaterLipZ = Math.max(0.3, baseMm * 0.12);
+
+  const pushTriC = (
+    ax: number,
+    ay: number,
+    az: number,
+    ar: number,
+    ag: number,
+    ab: number,
+    bx: number,
+    by: number,
+    bz: number,
+    br: number,
+    bg: number,
+    bb: number,
+    cx: number,
+    cy: number,
+    cz: number,
+    cr: number,
+    cg: number,
+    cb: number
+  ) => {
+    posOut.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    colOut.push(ar, ag, ab, br, bg, bb, cr, cg, cb);
+  };
+
+  interface CellVert {
+    x: number;
+    y: number;
+    z: number;
+    r: number;
+    g: number;
+    b: number;
+  }
+
+  const makeVert = (idx: number, x: number, y: number): CellVert => ({
+    x,
+    y,
+    z: heightsZ[idx],
+    r: vertColorsR[idx],
+    g: vertColorsG[idx],
+    b: vertColorsB[idx],
+  });
+
+  const lerpVert = (a: CellVert, b: CellVert, sA: number, sB: number): CellVert => {
+    const denom = sA - sB;
+    const rawT = Math.abs(denom) > 1e-12 ? sA / denom : 0.5;
+    const t = Math.max(0.03, Math.min(0.97, rawT));
+    return {
+      x: a.x + (b.x - a.x) * t,
+      y: a.y + (b.y - a.y) * t,
+      z: a.z + (b.z - a.z) * t,
+      r: a.r + (b.r - a.r) * t,
+      g: a.g + (b.g - a.g) * t,
+      b: a.b + (b.b - a.b) * t,
+    };
+  };
+
+  const emitWall = (a: CellVert, b: CellVert, zFloor: number) => {
+    pushTriC(
+      a.x, a.y, a.z, sideColor.r, sideColor.g, sideColor.b,
+      a.x, a.y, zFloor, sideColor.r, sideColor.g, sideColor.b,
+      b.x, b.y, zFloor, sideColor.r, sideColor.g, sideColor.b
+    );
+    pushTriC(
+      a.x, a.y, a.z, sideColor.r, sideColor.g, sideColor.b,
+      b.x, b.y, zFloor, sideColor.r, sideColor.g, sideColor.b,
+      b.x, b.y, b.z, sideColor.r, sideColor.g, sideColor.b
+    );
+  };
+
+  const emitLandPoly = (verts: CellVert[], shoreEdges: Array<[CellVert, CellVert]>) => {
+    if (verts.length < 3) return;
+    const vStart = verts[0];
+    for (let k = 1; k < verts.length - 1; k++) {
+      const vb = verts[k];
+      const vc = verts[k + 1];
+      pushTriC(
+        vStart.x, vStart.y, vStart.z, vStart.r, vStart.g, vStart.b,
+        vb.x, vb.y, vb.z, vb.r, vb.g, vb.b,
+        vc.x, vc.y, vc.z, vc.r, vc.g, vc.b
+      );
+      if (!openShell) {
+        pushTriC(
+          vStart.x, vStart.y, 0, sideColor.r, sideColor.g, sideColor.b,
+          vc.x, vc.y, 0, sideColor.r, sideColor.g, sideColor.b,
+          vb.x, vb.y, 0, sideColor.r, sideColor.g, sideColor.b
+        );
+      }
+    }
+    const wallFloor = openShell ? previewWaterLipZ : 0;
+    for (let i = 0; i < shoreEdges.length; i++) {
+      emitWall(shoreEdges[i][0], shoreEdges[i][1], wallFloor);
+    }
+  };
+
+  // Prepare negative glue-in pin sockets (STL export only, default markerMount === 'socket')
+  const markerMount = settings.markerMount ?? 'socket';
+  const socketSpec = getMarkerSocketSpec(frame);
+  const socketRadiusMm = socketSpec.holeDiameterMm / 2;
+  interface MarkerSocketPlan {
+    cx: number;
+    cy: number;
+    nx: number;
+    ny: number;
+    radiusMm: number;
+    box?: { cMin: number; cMax: number; rMin: number; rMax: number };
+  }
+  const markerSockets: MarkerSocketPlan[] = [];
+  const socketCellSkip = new Uint8Array(cellCols * cellRows);
+  const usedSocketBoxes: Array<{ cMin: number; cMax: number; rMin: number; rMax: number }> = [];
+
+  if (!openShell && markerMount === 'socket' && bounds && settings.markers && settings.markers.length > 0) {
+    const lonSpan = bounds.east - bounds.west;
+    const latSpan = bounds.north - bounds.south;
+    if (lonSpan > 0 && latSpan > 0) {
+      const cellW = widthMm / cellCols;
+      const cellH = heightMm / cellRows;
+      for (const m of settings.markers) {
+        const nx = (m.lng - bounds.west) / lonSpan;
+        const ny = (bounds.north - m.lat) / latSpan;
+        if (nx < 0 || nx > 1 || ny < 0 || ny > 1) continue;
+        if (
+          settings.layers.water &&
+          settings.waterCutout &&
+          sampleWaterSdf(nx, ny) < 0
+        ) {
+          continue;
+        }
+        const cx = (nx - 0.5) * widthMm;
+        const cy = (0.5 - ny) * heightMm;
+        const padMm = socketRadiusMm + 0.6;
+        const cMin = Math.max(1, Math.min(cellCols - 2, Math.floor((cx - padMm + widthMm / 2) / cellW)));
+        const cMax = Math.max(cMin + 1, Math.min(cellCols - 1, Math.ceil((cx + padMm + widthMm / 2) / cellW)));
+        const rMin = Math.max(1, Math.min(cellRows - 2, Math.floor((heightMm / 2 - (cy + padMm)) / cellH)));
+        const rMax = Math.max(rMin + 1, Math.min(cellRows - 1, Math.ceil((heightMm / 2 - (cy - padMm)) / cellH)));
+
+        let overlapsBox = false;
+        for (const ub of usedSocketBoxes) {
+          if (cMin <= ub.cMax && cMax >= ub.cMin && rMin <= ub.rMax && rMax >= ub.rMin) {
+            overlapsBox = true;
+            break;
+          }
+        }
+        let touchesWater = false;
+        for (let r = rMin; r <= rMax && !touchesWater; r++) {
+          for (let c = cMin; c <= cMax; c++) {
+            if (waterVertSdf[r * cols + c] < 0) {
+              touchesWater = true;
+              break;
+            }
+          }
+        }
+
+        if (!overlapsBox && !touchesWater) {
+          const box = { cMin, cMax, rMin, rMax };
+          usedSocketBoxes.push(box);
+          for (let r = rMin; r < rMax; r++) {
+            for (let c = cMin; c < cMax; c++) {
+              socketCellSkip[r * cellCols + c] = 1;
+            }
+          }
+          markerSockets.push({ cx, cy, nx, ny, radiusMm: socketRadiusMm, box });
+        } else {
+          // Near shoreline or overlapping box: subtract circular SDF hole into waterVertSdf for Marching Squares
+          const rNormX = socketRadiusMm / widthMm;
+          const rNormY = socketRadiusMm / heightMm;
+          for (let r = Math.max(0, rMin - 1); r <= Math.min(cellRows, rMax + 1); r++) {
+            const vy = r / cellRows;
+            for (let c = Math.max(0, cMin - 1); c <= Math.min(cellCols, cMax + 1); c++) {
+              const vx = c / cellCols;
+              const dMm = Math.hypot((vx - nx) * widthMm, (vy - ny) * heightMm);
+              const holeSdf = (dMm - socketRadiusMm) / Math.max(widthMm, heightMm);
+              const idx = r * cols + c;
+              if (holeSdf < waterVertSdf[idx]) {
+                waterVertSdf[idx] = holeSdf;
+              }
+            }
+          }
+          void rNormX;
+          void rNormY;
+          markerSockets.push({ cx, cy, nx, ny, radiusMm: socketRadiusMm });
+        }
+      }
+    }
+  }
+
+  for (let r = 0; r < cellRows; r++) {
+    const y0 = getY(r);
+    const y1 = getY(r + 1);
+    for (let c = 0; c < cellCols; c++) {
+      if (socketCellSkip[r * cellCols + c] === 1) {
+        continue;
+      }
+      const tl = r * cols + c;
+      const tr = tl + 1;
+      const bl = tl + cols;
+      const br = bl + 1;
+
+      const s0 = waterVertSdf[tl];
+      const s1 = waterVertSdf[bl];
+      const s2 = waterVertSdf[br];
+      const s3 = waterVertSdf[tr];
+
+      const l0 = s0 >= 0;
+      const l1 = s1 >= 0;
+      const l2 = s2 >= 0;
+      const l3 = s3 >= 0;
+      const mask = (l0 ? 1 : 0) | (l1 ? 2 : 0) | (l2 ? 4 : 0) | (l3 ? 8 : 0);
+
+      if (mask === 0) {
+        waterCutoutCells++;
+        continue;
+      }
+
+      const x0 = getX(c);
+      const x1 = getX(c + 1);
+      const v0 = makeVert(tl, x0, y0);
+      const v1 = makeVert(bl, x0, y1);
+      const v2 = makeVert(br, x1, y1);
+      const v3 = makeVert(tr, x1, y0);
+
+      if (mask === 15) {
+        pushTriC(
+          v0.x, v0.y, v0.z, v0.r, v0.g, v0.b,
+          v1.x, v1.y, v1.z, v1.r, v1.g, v1.b,
+          v3.x, v3.y, v3.z, v3.r, v3.g, v3.b
+        );
+        pushTriC(
+          v3.x, v3.y, v3.z, v3.r, v3.g, v3.b,
+          v1.x, v1.y, v1.z, v1.r, v1.g, v1.b,
+          v2.x, v2.y, v2.z, v2.r, v2.g, v2.b
+        );
+        if (!openShell) {
+          pushTriC(
+            v0.x, v0.y, 0, sideColor.r, sideColor.g, sideColor.b,
+            v3.x, v3.y, 0, sideColor.r, sideColor.g, sideColor.b,
+            v1.x, v1.y, 0, sideColor.r, sideColor.g, sideColor.b
+          );
+          pushTriC(
+            v3.x, v3.y, 0, sideColor.r, sideColor.g, sideColor.b,
+            v2.x, v2.y, 0, sideColor.r, sideColor.g, sideColor.b,
+            v1.x, v1.y, 0, sideColor.r, sideColor.g, sideColor.b
+          );
+          if (c === 0) emitWall(v0, v1, 0);
+          if (r === cellRows - 1) emitWall(v1, v2, 0);
+          if (c === cellCols - 1) emitWall(v2, v3, 0);
+          if (r === 0) emitWall(v3, v0, 0);
+        }
+        continue;
+      }
+
+      // Mixed shoreline cell (Marching Squares sub-cell clipping)
+      waterCutoutCells++;
+      const corners = [v0, v1, v2, v3];
+      const sdfs = [s0, s1, s2, s3];
+      const lands = [l0, l1, l2, l3];
+      const edgeCache: Array<CellVert | null> = [null, null, null, null];
+      const getEdgeCross = (edgeIdx: number): CellVert => {
+        const cached = edgeCache[edgeIdx];
+        if (cached) return cached;
+        const nextIdx = (edgeIdx + 1) % 4;
+        const cross = lerpVert(corners[edgeIdx], corners[nextIdx], sdfs[edgeIdx], sdfs[nextIdx]);
+        edgeCache[edgeIdx] = cross;
+        return cross;
+      };
+
+      if (mask === 5) {
+        const sCenter = 0.25 * (s0 + s1 + s2 + s3);
+        const e0 = getEdgeCross(0);
+        const e1 = getEdgeCross(1);
+        const e2 = getEdgeCross(2);
+        const e3 = getEdgeCross(3);
+        if (sCenter < 0) {
+          emitLandPoly([v0, e0, e3], [[e0, e3]]);
+          emitLandPoly([v2, e2, e1], [[e2, e1]]);
+        } else {
+          emitLandPoly(
+            [v0, e0, e1, v2, e2, e3],
+            [
+              [e0, e1],
+              [e2, e3],
+            ]
+          );
+        }
+      } else if (mask === 10) {
+        const sCenter = 0.25 * (s0 + s1 + s2 + s3);
+        const e0 = getEdgeCross(0);
+        const e1 = getEdgeCross(1);
+        const e2 = getEdgeCross(2);
+        const e3 = getEdgeCross(3);
+        if (sCenter < 0) {
+          emitLandPoly([v1, e1, e0], [[e1, e0]]);
+          emitLandPoly([v3, e3, e2], [[e3, e2]]);
+        } else {
+          emitLandPoly(
+            [v1, e1, e2, v3, e3, e0],
+            [
+              [e1, e2],
+              [e3, e0],
+            ]
+          );
+        }
+      } else {
+        const poly: CellVert[] = [];
+        let shoreStart: CellVert | null = null;
+        let shoreEnd: CellVert | null = null;
+        for (let i = 0; i < 4; i++) {
+          const next = (i + 1) % 4;
+          if (lands[i]) {
+            poly.push(corners[i]);
+          }
+          if (lands[i] !== lands[next]) {
+            const p = getEdgeCross(i);
+            poly.push(p);
+            if (lands[i]) {
+              shoreStart = p;
+            } else {
+              shoreEnd = p;
+            }
+          }
+        }
+        emitLandPoly(poly, shoreStart && shoreEnd ? [[shoreStart, shoreEnd]] : []);
+      }
+
+      if (!openShell) {
+        const emitOuterEdge = (edgeIdx: number) => {
+          const nextIdx = (edgeIdx + 1) % 4;
+          if (lands[edgeIdx] && lands[nextIdx]) {
+            emitWall(corners[edgeIdx], corners[nextIdx], 0);
+          } else if (lands[edgeIdx]) {
+            emitWall(corners[edgeIdx], getEdgeCross(edgeIdx), 0);
+          } else if (lands[nextIdx]) {
+            emitWall(getEdgeCross(edgeIdx), corners[nextIdx], 0);
+          }
+        };
+        if (c === 0) emitOuterEdge(0);
+        if (r === cellRows - 1) emitOuterEdge(1);
+        if (c === cellCols - 1) emitOuterEdge(2);
+        if (r === 0) emitOuterEdge(3);
+      }
+    }
+  }
+
+  // Stitch exact 16-sided cylindrical pin sockets into skipped terrain grid boxes
+  const SOCKET_SEGMENTS = 16;
+  for (const sock of markerSockets) {
+    if (!sock.box) continue;
+    const { cMin, cMax, rMin, rMax } = sock.box;
+    const perimeter: CellVert[] = [];
+    // CCW outer box perimeter: bottom (L->R), right (B->T), top (R->L), left (T->B)
+    for (let c = cMin; c < cMax; c++) perimeter.push(makeVert(rMax * cols + c, getX(c), getY(rMax)));
+    for (let r = rMax; r > rMin; r--) perimeter.push(makeVert(r * cols + cMax, getX(cMax), getY(r)));
+    for (let c = cMax; c > cMin; c--) perimeter.push(makeVert(rMin * cols + c, getX(c), getY(rMin)));
+    for (let r = rMin; r < rMax; r++) perimeter.push(makeVert(r * cols + cMin, getX(cMin), getY(r)));
+
+    const M = perimeter.length;
+    if (M < 4) continue;
+
+    const startAng = Math.atan2(perimeter[0].y - sock.cy, perimeter[0].x - sock.cx);
+    const circle: CellVert[] = [];
+    const centerC = Math.max(0, Math.min(cellCols, Math.round(sock.nx * cellCols)));
+    const centerR = Math.max(0, Math.min(cellRows, Math.round(sock.ny * cellRows)));
+    const cIdxCol = centerR * cols + centerC;
+    const cr = vertColorsR[cIdxCol];
+    const cg = vertColorsG[cIdxCol];
+    const cb = vertColorsB[cIdxCol];
+
+    for (let j = 0; j < SOCKET_SEGMENTS; j++) {
+      const ang = startAng + (j / SOCKET_SEGMENTS) * Math.PI * 2;
+      const cx = sock.cx + Math.cos(ang) * sock.radiusMm;
+      const cy = sock.cy + Math.sin(ang) * sock.radiusMm;
+      const vnx = cx / widthMm + 0.5;
+      const vny = 0.5 - cy / heightMm;
+      circle.push({
+        x: cx,
+        y: cy,
+        z: sampleZ(vnx, vny),
+        r: cr,
+        g: cg,
+        b: cb,
+      });
+    }
+
+    // Use earcut via THREE.ShapeUtils so off-center holes in rectangular grid boxes never invert winding
+    const holeVerts = [...circle].reverse();
+    const allVerts = [...perimeter, ...holeVerts];
+    const outer2d = perimeter.map((p) => new THREE.Vector2(p.x, p.y));
+    const hole2d = holeVerts.map((p) => new THREE.Vector2(p.x, p.y));
+    const faces = THREE.ShapeUtils.triangulateShape(outer2d, [hole2d]);
+
+    for (const [i0, i1, i2] of faces) {
+      let a = allVerts[i0];
+      let b = allVerts[i1];
+      let c = allVerts[i2];
+      const cross2d = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+      if (cross2d < 0) {
+        const tmp = b;
+        b = c;
+        c = tmp;
+      }
+      pushTriC(
+        a.x, a.y, a.z, a.r, a.g, a.b,
+        b.x, b.y, b.z, b.r, b.g, b.b,
+        c.x, c.y, c.z, c.r, c.g, c.b
+      );
+      pushTriC(
+        a.x, a.y, 0, sideColor.r, sideColor.g, sideColor.b,
+        c.x, c.y, 0, sideColor.r, sideColor.g, sideColor.b,
+        b.x, b.y, 0, sideColor.r, sideColor.g, sideColor.b
+      );
+    }
+
+    // 16 inward-facing vertical socket walls down to Z=0
+    for (let j = 0; j < SOCKET_SEGMENTS; j++) {
+      emitWall(circle[(j + 1) % SOCKET_SEGMENTS], circle[j], 0);
+    }
+  }
+
+  const baseGeometry = new THREE.BufferGeometry();
+  baseGeometry.setAttribute(
+    'position',
+    new THREE.BufferAttribute(new Float32Array(posOut), 3)
+  );
+  baseGeometry.setAttribute(
+    'color',
+    new THREE.BufferAttribute(new Float32Array(colOut), 3)
+  );
+  baseGeometry.computeVertexNormals();
+
+  const hasCutout = Boolean(
+    settings.layers.water && settings.waterCutout && waterCutoutCells > 0
+  );
+
+  const isCentroidInWater = (polygon: NormalizedPoint[]): boolean => {
+    if (!hasCutout || polygon.length === 0) return false;
+    let cx = 0;
+    let cy = 0;
+    for (let i = 0; i < polygon.length; i++) {
+      cx += polygon[i].x;
+      cy += polygon[i].y;
+    }
+    cx /= polygon.length;
+    cy /= polygon.length;
+    return sampleWaterSdf(cx, cy) < 0;
+  };
+
+  const isPolygonNearSocket = (polygon: NormalizedPoint[]): boolean => {
+    if (markerSockets.length === 0 || polygon.length === 0) return false;
+    const box = toPolyBBox(polygon);
+    for (const sock of markerSockets) {
+      const clearMm = sock.radiusMm + 0.3;
+      const padX = clearMm / widthMm;
+      const padY = clearMm / heightMm;
+      if (
+        sock.nx < box.minX - padX ||
+        sock.nx > box.maxX + padX ||
+        sock.ny < box.minY - padY ||
+        sock.ny > box.maxY + padY
+      ) {
+        continue;
+      }
+      if (pointInPolyBBox(sock.nx, sock.ny, box)) return true;
+      for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+        const ax = (polygon[j].x - 0.5) * widthMm;
+        const ay = (0.5 - polygon[j].y) * heightMm;
+        const bx = (polygon[i].x - 0.5) * widthMm;
+        const by = (0.5 - polygon[i].y) * heightMm;
+        if (distToSegSq(sock.cx, sock.cy, ax, ay, bx, by) <= clearMm * clearMm) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const parkParts: THREE.BufferGeometry[] = [];
+  if (settings.layers.greenery && !hasElevation && cityData) {
+    for (const p of cityData.parks) {
+      if (isCentroidInWater(p.polygon)) continue;
+      if (isPolygonNearSocket(p.polygon)) continue;
+      const zBottom = openShell ? baseMm - 0.1 : 0;
+      const depth = openShell ? 0.45 : baseMm + 0.35;
+      const g = createPolygonPrism(p.polygon, widthMm, heightMm, zBottom, depth);
+      if (g) parkParts.push(g);
+    }
+  }
+  const parksGeometry = mergeNonIndexedGeometries(parkParts);
+  parkParts.forEach((g) => g.dispose());
+
+  const waterParts: THREE.BufferGeometry[] = [];
+  if (settings.layers.water && !settings.waterCutout && cityData) {
+    for (const w of cityData.water) {
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const p of w.polygon) {
+        const z = sampleZ(p.x, p.y);
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+      const zBottom = openShell ? Math.max(0.05, minZ - 0.5) : 0;
+      const topZ = (hasElevation ? maxZ * 0.15 + minZ * 0.85 : baseMm) + 0.72;
+      const g = createPolygonPrism(
+        w.polygon,
+        widthMm,
+        heightMm,
+        zBottom,
+        Math.max(0.25, topZ - zBottom),
+        w.holes
+      );
+      if (g) waterParts.push(g);
+    }
+    const waterLineBotZ = openShell ? undefined : () => 0;
+    for (const wl of cityData.waterLines ?? []) {
+      const wlW = wl.tier === 'river' ? 3.2 : wl.tier === 'canal' ? 2.2 : 1.4;
+      const g = createSlopedRoadRibbon(
+        wl.points,
+        widthMm,
+        heightMm,
+        wlW,
+        sampleZ,
+        0.72,
+        0.55,
+        waterLineBotZ
+      );
+      if (g) waterParts.push(g);
+    }
+  }
+  const waterGeometry = mergeNonIndexedGeometries(waterParts);
+  waterParts.forEach((g) => g.dispose());
+
+  const roadParts: THREE.BufferGeometry[] = [];
+  if (settings.layers.roads && cityData) {
+    const groundBotZ = openShell ? undefined : () => 0;
+    const bridgeSampleBotZ = openShell
+      ? undefined
+      : !hasCutout
+        ? () => 0
+        : (nx: number, ny: number) =>
+            sampleWaterSdf(nx, ny) < 0 ? Math.max(0.25, sampleZ(nx, ny) - 0.45) : 0;
+
+    const splitAtWaterCrossings = (pts: NormalizedPoint[]): NormalizedPoint[] => {
+      if (!hasCutout || openShell || pts.length < 2) return pts;
+      const out: NormalizedPoint[] = [pts[0]];
+      const maxStep = 0.5 / Math.max(cellCols, cellRows);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const len = Math.hypot(b.x - a.x, b.y - a.y);
+        const n = Math.max(1, Math.ceil(len / maxStep));
+        let prevT = 0;
+        let prevIn = sampleWaterSdf(a.x, a.y) < 0;
+        for (let k = 1; k <= n; k++) {
+          const t = k / n;
+          const x = a.x + (b.x - a.x) * t;
+          const y = a.y + (b.y - a.y) * t;
+          const curIn = sampleWaterSdf(x, y) < 0;
+          if (curIn !== prevIn) {
+            let lo = prevT;
+            let hi = t;
+            for (let it = 0; it < 4; it++) {
+              const m = (lo + hi) * 0.5;
+              const mx = a.x + (b.x - a.x) * m;
+              const my = a.y + (b.y - a.y) * m;
+              if ((sampleWaterSdf(mx, my) < 0) === prevIn) {
+                lo = m;
+              } else {
+                hi = m;
+              }
+            }
+            const ct = (lo + hi) * 0.5;
+            out.push({
+              x: a.x + (b.x - a.x) * ct,
+              y: a.y + (b.y - a.y) * ct,
+            });
+          }
+          prevT = t;
+          prevIn = curIn;
+        }
+        out.push(b);
+      }
+      return out;
+    };
+
+    for (const road of cityData.roads) {
+      const roadW =
+        road.tier === 'motorway'
+          ? 2.8
+          : road.tier === 'primary'
+            ? 2.1
+            : road.tier === 'secondary'
+              ? 1.5
+              : 1.0;
+      const roadH =
+        road.tier === 'motorway'
+          ? 1.65
+          : road.tier === 'primary'
+            ? 1.45
+            : road.tier === 'secondary'
+              ? 1.25
+              : 1.05;
+      const makeSkipRoadSeg =
+        markerSockets.length === 0
+          ? undefined
+          : (ax: number, ay: number, bx: number, by: number): boolean => {
+              const clearR = socketRadiusMm + roadW * 0.35;
+              const clearRSq = clearR * clearR;
+              for (const sock of markerSockets) {
+                if (distToSegSq(sock.cx, sock.cy, ax, ay, bx, by) < clearRSq) {
+                  return true;
+                }
+              }
+              return false;
+            };
+      if (hasCutout && !road.isBridge) {
+        const landMargin = Math.min(
+          0.0045,
+          (roadW * 0.55) / Math.min(widthMm, heightMm)
+        );
+        const resolvedPts = resolveRoadOverWater(road.points, landMargin);
+        const g = createSlopedRoadRibbon(
+          resolvedPts,
+          widthMm,
+          heightMm,
+          roadW,
+          sampleZ,
+          roadH,
+          0.5,
+          groundBotZ,
+          makeSkipRoadSeg
+        );
+        if (g) roadParts.push(g);
+      } else if (road.isBridge) {
+        const g = createSlopedRoadRibbon(
+          splitAtWaterCrossings(road.points),
+          widthMm,
+          heightMm,
+          roadW,
+          sampleZ,
+          roadH,
+          0.5,
+          bridgeSampleBotZ,
+          makeSkipRoadSeg
+        );
+        if (g) roadParts.push(g);
+      } else {
+        const g = createSlopedRoadRibbon(
+          road.points,
+          widthMm,
+          heightMm,
+          roadW,
+          sampleZ,
+          roadH,
+          0.5,
+          groundBotZ,
+          makeSkipRoadSeg
+        );
+        if (g) roadParts.push(g);
+      }
+    }
+    for (const br of cityData.bridges ?? []) {
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const p of br.polygon) {
+        const z = sampleZ(p.x, p.y);
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+      const zBottom = !openShell && !hasCutout ? 0 : Math.max(0.25, minZ - 0.3);
+      const topZ = maxZ + 1.55;
+      const g = createPolygonPrism(
+        br.polygon,
+        widthMm,
+        heightMm,
+        zBottom,
+        Math.max(0.4, topZ - zBottom),
+        br.holes
+      );
+      if (g) roadParts.push(g);
+    }
+  }
+  const roadsGeometry = mergeNonIndexedGeometries(roadParts);
+  roadParts.forEach((g) => g.dispose());
+
+  const buildingParts: THREE.BufferGeometry[] = [];
+  if (settings.layers.buildings && cityData) {
+    let maxBuildingH = 12;
+    for (const b of cityData.buildings) {
+      if (b.heightMeters > maxBuildingH) maxBuildingH = b.heightMeters;
+    }
+    const scaleFactor =
+      (settings.maxReliefHeightMm / Math.max(15, maxBuildingH)) *
+      settings.buildingScale;
+
+    for (const b of cityData.buildings) {
+      if (isCentroidInWater(b.polygon)) continue;
+      if (isPolygonNearSocket(b.polygon)) continue;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const p of b.polygon) {
+        const z = sampleZ(p.x, p.y);
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+      const hMm = Math.min(
+        settings.maxReliefHeightMm * 1.15,
+        Math.max(2.0, b.heightMeters * scaleFactor)
+      );
+      const zBottom = openShell ? Math.max(0.05, minZ - 0.6) : 0;
+      const topZ = maxZ + hMm;
+      const g = createPolygonPrism(
+        b.polygon,
+        widthMm,
+        heightMm,
+        zBottom,
+        topZ - zBottom,
+        b.holes
+      );
+      if (g) {
+        buildingParts.push(g);
+        if (topZ > actualMaxZ) actualMaxZ = topZ;
+      }
+    }
+  }
+  const buildingsGeometry = mergeNonIndexedGeometries(buildingParts);
+  buildingParts.forEach((g) => g.dispose());
+
+  // 3D-printable POI icon markers anchored cleanly onto sampleZ(nx, ny) (SIG-007)
+  // Preview (openShell === true) always renders colored raised markers;
+  // STL exports omit markersGeometry when markerMount === 'socket' (sockets cut in base, pins exported via pins-stl).
+  const markerPositions: number[] = [];
+  const markerColors: number[] = [];
+  if (
+    (openShell || markerMount === 'raised') &&
+    bounds &&
+    settings.markers &&
+    settings.markers.length > 0
+  ) {
+    const lonSpan = bounds.east - bounds.west;
+    const latSpan = bounds.north - bounds.south;
+    if (lonSpan > 0 && latSpan > 0) {
+      for (const m of settings.markers) {
+        const nx = (m.lng - bounds.west) / lonSpan;
+        const ny = (bounds.north - m.lat) / latSpan;
+        if (nx < 0 || nx > 1 || ny < 0 || ny > 1) continue;
+
+        const cx = (nx - 0.5) * widthMm;
+        const cy = (0.5 - ny) * heightMm;
+        const outline = getMarkerIconOutline(m.icon);
+        const pts = outline.map(
+          (p) => new THREE.Vector2(cx + p.x * m.sizeMm, cy + p.y * m.sizeMm)
+        );
+        if (pts.length < 3) continue;
+
+        const surfaceZ = sampleZ(nx, ny);
+        const zBottom = openShell ? Math.max(0.25, surfaceZ - 0.6) : 0;
+        const topZ = surfaceZ + m.heightMm + 1.5;
+        const shape = new THREE.Shape(pts);
+        const extruded = new THREE.ExtrudeGeometry(shape, {
+          depth: Math.max(1.2, topZ - zBottom),
+          bevelEnabled: false,
+          curveSegments: 1,
+        });
+        extruded.translate(0, 0, zBottom);
+        const nonIdx = extruded.index ? extruded.toNonIndexed() : extruded;
+        const pos = nonIdx.getAttribute('position') as THREE.BufferAttribute;
+        const col = new THREE.Color(/^#[0-9a-fA-F]{6}$/.test(m.color) ? m.color : '#c83e37');
+        for (let i = 0; i < pos.count; i++) {
+          markerPositions.push(pos.getX(i), pos.getY(i), pos.getZ(i));
+          markerColors.push(col.r, col.g, col.b);
+        }
+        if (topZ > actualMaxZ) actualMaxZ = topZ;
+        if (nonIdx !== extruded) nonIdx.dispose();
+        extruded.dispose();
+      }
+    }
+  }
+  const markersGeometry = new THREE.BufferGeometry();
+  markersGeometry.setAttribute(
+    'position',
+    new THREE.BufferAttribute(new Float32Array(markerPositions), 3)
+  );
+  markersGeometry.setAttribute(
+    'color',
+    new THREE.BufferAttribute(new Float32Array(markerColors), 3)
+  );
+  if (markerPositions.length > 0) {
+    markersGeometry.computeVertexNormals();
+  }
+
+  const allExportGeometries = [
+    baseGeometry,
+    waterGeometry,
+    parksGeometry,
+    roadsGeometry,
+    buildingsGeometry,
+    markersGeometry,
+  ];
+
+  let triangles = 0;
+  for (const g of allExportGeometries) {
+    const pos = g.getAttribute('position');
+    if (pos) triangles += Math.floor(pos.count / 3);
+  }
+
+  return {
+    baseGeometry,
+    waterGeometry,
+    parksGeometry,
+    roadsGeometry,
+    buildingsGeometry,
+    markersGeometry,
+    allExportGeometries,
+    normalizedHeights,
+    width: cols,
+    height: rows,
+    triangles,
+    totalThicknessMm: actualMaxZ,
+    waterCutoutCells,
+  };
+}
+
+/**
+ * Builds support-free upside-down icon caps with vertical cylindrical glue-in pegs (flat at Z = 0).
+ */
+export function buildMarkerPinsGeometries(
+  frame: FrameSize,
+  settings: FabricationSettings
+): THREE.BufferGeometry[] {
+  const markers = settings.markers ?? [];
+  if (markers.length === 0) return [];
+  const spec = getMarkerSocketSpec(frame);
+  const pegR = spec.pegDiameterMm / 2;
+  const pegLen = spec.pegLengthMm;
+  const out: THREE.BufferGeometry[] = [];
+  let cursorX = 0;
+
+  for (let i = 0; i < markers.length; i++) {
+    const m = markers[i];
+    const capH = Math.max(2.2, Math.min(4.5, m.heightMm * 0.65));
+    const centerX = cursorX + m.sizeMm / 2;
+    cursorX += m.sizeMm + 6;
+
+    // Mirror X so flipping the pin upside-down onto the map preserves icon orientation
+    const rawOutline = getMarkerIconOutline(m.icon);
+    const pts = rawOutline.map(
+      (p) => new THREE.Vector2(-p.x * m.sizeMm, p.y * m.sizeMm)
+    );
+    pts.reverse();
+    if (pts.length < 3) continue;
+
+    const shape = new THREE.Shape(pts);
+    const capGeom = new THREE.ExtrudeGeometry(shape, {
+      depth: capH,
+      bevelEnabled: false,
+      curveSegments: 1,
+    });
+    capGeom.translate(centerX, 0, 0);
+    out.push(capGeom);
+
+    const pegTotalH = capH + pegLen;
+    const pegGeom = new THREE.CylinderGeometry(pegR, pegR, pegTotalH, 24);
+    pegGeom.rotateX(Math.PI / 2);
+    pegGeom.translate(centerX, 0, pegTotalH / 2);
+    out.push(pegGeom);
+  }
+
+  return out;
+}
+
+/**
+ * Full-resolution watertight manifold builder reserved for ADMIN / OPERATOR fabrication exports.
+ */
+export function buildUnifiedMapMeshes(
+  terrainGrid: TerrainGrid | null,
+  cityData: CityData | null,
+  frame: FrameSize,
+  settings: FabricationSettings,
+  bounds?: GeoBounds
+): UnifiedBuildResult {
+  return buildUnifiedInternal(terrainGrid, cityData, frame, settings, false, bounds);
+}
+
+/**
+ * Strips downward-facing bottom triangles (normal.z < -0.9) so preview overlays are open shells.
+ * Preserves optional per-vertex color attribute.
+ */
+function stripBottomFaces(geom: THREE.BufferGeometry): THREE.BufferGeometry {
+  const pos = geom.getAttribute('position') as THREE.BufferAttribute | undefined;
+  if (!pos || pos.count < 3) return geom;
+  const col = geom.getAttribute('color') as THREE.BufferAttribute | undefined;
+
+  const vA = new THREE.Vector3();
+  const vB = new THREE.Vector3();
+  const vC = new THREE.Vector3();
+  const ab = new THREE.Vector3();
+  const ac = new THREE.Vector3();
+  const normal = new THREE.Vector3();
+
+  const kept: number[] = [];
+  const keptCol: number[] = [];
+  for (let i = 0; i + 2 < pos.count; i += 3) {
+    vA.fromBufferAttribute(pos, i);
+    vB.fromBufferAttribute(pos, i + 1);
+    vC.fromBufferAttribute(pos, i + 2);
+    ab.subVectors(vB, vA);
+    ac.subVectors(vC, vA);
+    normal.crossVectors(ab, ac).normalize();
+    if (normal.z < -0.9) continue;
+    kept.push(vA.x, vA.y, vA.z, vB.x, vB.y, vB.z, vC.x, vC.y, vC.z);
+    if (col && col.count === pos.count) {
+      keptCol.push(
+        col.getX(i), col.getY(i), col.getZ(i),
+        col.getX(i + 1), col.getY(i + 1), col.getZ(i + 1),
+        col.getX(i + 2), col.getY(i + 2), col.getZ(i + 2)
+      );
+    }
+  }
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(new Float32Array(kept), 3));
+  if (keptCol.length === kept.length && keptCol.length > 0) {
+    out.setAttribute('color', new THREE.BufferAttribute(new Float32Array(keptCol), 3));
+  }
+  return out;
+}
+
+function quantizeAndEncodeFloat32(arr: Float32Array): string {
+  const quantized = new Float32Array(arr.length);
+  for (let i = 0; i < arr.length; i++) {
+    quantized[i] = Math.round(arr[i] * 10000) / 10000;
+  }
+  return Buffer.from(
+    quantized.buffer,
+    quantized.byteOffset,
+    quantized.byteLength
+  ).toString('base64');
+}
+
+function encodeNormalizedLayer(
+  geom: THREE.BufferGeometry,
+  scaleDivisor: number,
+  includeColors: boolean
+): Tier1PreviewLayer {
+  const pos = geom.getAttribute('position') as THREE.BufferAttribute | undefined;
+  if (!pos || pos.count === 0) {
+    return { vertexCount: 0, positionsBase64: '' };
+  }
+
+  const scaledPos = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count * 3; i++) {
+    scaledPos[i] = pos.array[i] / scaleDivisor;
+  }
+
+  const layer: Tier1PreviewLayer = {
+    vertexCount: pos.count,
+    positionsBase64: quantizeAndEncodeFloat32(scaledPos),
+  };
+
+  if (includeColors) {
+    const col = geom.getAttribute('color') as THREE.BufferAttribute | undefined;
+    if (col && col.count === pos.count) {
+      layer.colorsBase64 = quantizeAndEncodeFloat32(col.array as Float32Array);
+    }
+  }
+
+  return layer;
+}
+
+/**
+ * Tier 1 Protected Preview Builder:
+ * - Decimated grid (<= 84 cells on longest side)
+ * - Open-shell, non-manifold geometry (base omits bottom cap & side walls; overlays strip bottom faces)
+ * - Normalized unit coordinates (X, Y inside [-0.5, +0.5]; no physical mm leaked)
+ */
+export function buildTier1Preview(
+  terrainGrid: TerrainGrid | null,
+  cityData: CityData | null,
+  frame: FrameSize,
+  settings: FabricationSettings,
+  bounds?: GeoBounds
+): Tier1PreviewResponse {
+  const built = buildUnifiedInternal(terrainGrid, cityData, frame, settings, true, bounds);
+  const longestMm = Math.max(frame.innerWidthMm, frame.innerHeightMm);
+
+  const waterOpen = stripBottomFaces(built.waterGeometry);
+  const parksOpen = stripBottomFaces(built.parksGeometry);
+  const roadsOpen = stripBottomFaces(built.roadsGeometry);
+  const buildingsOpen = stripBottomFaces(built.buildingsGeometry);
+  const markersOpen = stripBottomFaces(built.markersGeometry);
+
+  const layers = {
+    base: encodeNormalizedLayer(built.baseGeometry, longestMm, true),
+    water: encodeNormalizedLayer(waterOpen, longestMm, false),
+    parks: encodeNormalizedLayer(parksOpen, longestMm, false),
+    roads: encodeNormalizedLayer(roadsOpen, longestMm, false),
+    buildings: encodeNormalizedLayer(buildingsOpen, longestMm, false),
+    markers: encodeNormalizedLayer(markersOpen, longestMm, true),
+  };
+
+  const previewTriangles = Math.floor(
+    (layers.base.vertexCount +
+      layers.water.vertexCount +
+      layers.parks.vertexCount +
+      layers.roads.vertexCount +
+      layers.buildings.vertexCount +
+      layers.markers.vertexCount) /
+      3
+  );
+
+  // Clean up Three.js geometries after serialization
+  built.allExportGeometries.forEach((g) => g.dispose());
+  waterOpen.dispose();
+  parksOpen.dispose();
+  roadsOpen.dispose();
+  buildingsOpen.dispose();
+  markersOpen.dispose();
+
+  const wood = findWoodFinish(settings.woodFinishId);
+  const material = findReliefMaterial(settings.reliefMaterialId);
+  const resolvedFrame = frame;
+  const estimatedPriceRsd =
+    wood && material ? calculatePriceRsd(resolvedFrame, wood, material) : resolvedFrame.priceRsd;
+
+  const isFallback =
+    (settings.layers.elevation && terrainGrid?.source === 'procedural-fallback') ||
+    (settings.layers.buildings && cityData?.source === 'procedural-fallback');
+
+  const sourceParts: string[] = [];
+  if (settings.layers.elevation && terrainGrid) {
+    sourceParts.push(terrainGrid.source === 'aws-terrarium' ? 'DEM' : 'Demo DEM');
+  }
+  if (cityData && (settings.layers.water || settings.layers.greenery || settings.layers.roads || settings.layers.buildings)) {
+    sourceParts.push(cityData.source === 'osm-overpass' ? 'OSM' : 'Demo OSM');
+  }
+
+  return {
+    tier: 1,
+    openShell: true,
+    unitBounds: {
+      width: Number((frame.innerWidthMm / longestMm).toFixed(4)),
+      height: Number((frame.innerHeightMm / longestMm).toFixed(4)),
+      maxZ: Number((built.totalThicknessMm / longestMm).toFixed(4)),
+    },
+    hasWaterCutout: Boolean(settings.layers.water && settings.waterCutout),
+    waterCutoutCells: built.waterCutoutCells,
+    isFallback,
+    estimatedPriceRsd,
+    stats: {
+      previewTriangles,
+      gridWidth: built.width,
+      gridHeight: built.height,
+      sourceLabel: sourceParts.join(' + ') || 'Preview',
+      buildingCount: cityData?.buildings.length ?? 0,
+      roadCount: cityData?.roads.length ?? 0,
+      minElevM: terrainGrid ? Math.round(terrainGrid.minElevation) : undefined,
+      maxElevM: terrainGrid ? Math.round(terrainGrid.maxElevation) : undefined,
+    },
+    layers,
+  };
+}
