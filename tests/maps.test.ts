@@ -8,9 +8,10 @@ import {
   chooseOptimalZoom,
   computeTileSpan,
 } from '../src/map-engine/elevation.js';
-import { MAX_PREVIEW_GRID, buildTier1Preview } from '../src/map-engine/meshBuilder.js';
+import { MAX_PREVIEW_GRID, buildTier1Preview, buildUnifiedMapMeshes } from '../src/map-engine/meshBuilder.js';
+import { analyzePrintability } from '../src/map-engine/printabilityCheck.js';
 import { assembleMultipolygonRings, buildOverpassQuery } from '../src/map-engine/overpass.js';
-import type { CityData, Tier1PreviewResponse } from '../src/map-engine/types.js';
+import type { CityData, TerrainGrid, Tier1PreviewResponse } from '../src/map-engine/types.js';
 
 function extractCookie(setCookieHeader: string | string[] | undefined): string {
   const raw = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
@@ -637,6 +638,236 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     expect(jsonRes.statusCode).toBe(200);
     const spec = jsonRes.json() as { woodFrameCutListMm: { rabbetClearanceMm: number } };
     expect(spec.woodFrameCutListMm.rabbetClearanceMm).toBe(0.5);
+
+    await app.close();
+  });
+
+  it('grounds all non-bridge STL layers to Z=0, skips waterfront floating structures, and isolates bridge overhangs', () => {
+    const frame = findFrameSize('30x30')!;
+    const gridW = 24;
+    const gridH = 24;
+    const heights = new Float32Array(gridW * gridH);
+    for (let r = 0; r < gridH; r++) {
+      for (let c = 0; c < gridW; c++) {
+        heights[r * gridW + c] = 100 + c * 6 + r * 3;
+      }
+    }
+    const slopedGrid: TerrainGrid = {
+      width: gridW,
+      height: gridH,
+      elevations: heights,
+      minElevationM: 100,
+      maxElevationM: 310,
+      source: 'terrarium',
+    };
+
+    const cityData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      water: [
+        {
+          id: 'river-cut',
+          polygon: [
+            { x: 0.44, y: 0.0 },
+            { x: 0.56, y: 0.0 },
+            { x: 0.56, y: 1.0 },
+            { x: 0.44, y: 1.0 },
+          ],
+        },
+      ],
+      parks: [
+        {
+          id: 'land-park',
+          polygon: [
+            { x: 0.1, y: 0.1 },
+            { x: 0.25, y: 0.1 },
+            { x: 0.25, y: 0.25 },
+            { x: 0.1, y: 0.25 },
+          ],
+        },
+        {
+          id: 'water-park',
+          polygon: [
+            { x: 0.47, y: 0.3 },
+            { x: 0.53, y: 0.3 },
+            { x: 0.53, y: 0.4 },
+            { x: 0.47, y: 0.4 },
+          ],
+        },
+      ],
+      buildings: [
+        {
+          id: 'land-building',
+          heightMeters: 18,
+          polygon: [
+            { x: 0.15, y: 0.55 },
+            { x: 0.25, y: 0.55 },
+            { x: 0.25, y: 0.65 },
+            { x: 0.15, y: 0.65 },
+          ],
+        },
+        {
+          id: 'floating-pier-building',
+          heightMeters: 10,
+          polygon: [
+            { x: 0.47, y: 0.6 },
+            { x: 0.53, y: 0.6 },
+            { x: 0.53, y: 0.68 },
+            { x: 0.47, y: 0.68 },
+          ],
+        },
+      ],
+      roads: [
+        {
+          id: 'riverside-road',
+          tier: 'primary',
+          isBridge: false,
+          points: [
+            { x: 0.445, y: 0.12 },
+            { x: 0.445, y: 0.88 },
+          ],
+        },
+        {
+          id: 'explicit-bridge',
+          tier: 'primary',
+          isBridge: true,
+          points: [
+            { x: 0.25, y: 0.5 },
+            { x: 0.75, y: 0.5 },
+          ],
+        },
+      ],
+      source: 'osm-overpass',
+    };
+
+    const baseSettings = {
+      mode: 'city' as const,
+      frameSizeId: '30x30',
+      woodFinishId: 'oak',
+      reliefMaterialId: 'pla-ivory',
+      baseThicknessMm: 3.5,
+      maxReliefHeightMm: 14,
+      exaggeration: 1.4,
+      smoothing: 1,
+      resolution: 48,
+      contourLayers: 8,
+      buildingScale: 1.0,
+      plaqueTitle: 'Printability Test',
+      plaqueSubtitle: '',
+      layers: {
+        elevation: true,
+        water: true,
+        greenery: true,
+        roads: true,
+        buildings: true,
+      },
+      colorStyle: 'natural' as const,
+      markers: [
+        {
+          id: 'm1',
+          icon: 'star' as const,
+          lat: 44.9,
+          lng: 21.408,
+          color: '#c83e37',
+          sizeMm: 12,
+          heightMm: 4,
+        },
+      ],
+    };
+
+    // With water cutout: non-bridge layers grounded, bridge spans reported separately
+    const builtCutout = buildUnifiedMapMeshes(
+      slopedGrid,
+      cityData,
+      frame,
+      { ...baseSettings, waterCutout: true },
+      SAMPLE_MAP_PAYLOAD.bounds
+    );
+    try {
+      const report = analyzePrintability(builtCutout);
+      expect(report.minZMm).toBe(0);
+      expect(report.nonBridgeOverhangTriangles).toBe(0);
+      expect(report.isSupportFreeNonBridge).toBe(true);
+      expect(report.bridgeOverhangTriangles).toBeGreaterThan(0);
+      expect(report.hasBridgeSpansOverCutout).toBe(true);
+
+      // Verify waterfront building centroid inside water was skipped
+      const bPos = builtCutout.buildingsGeometry.getAttribute('position');
+      let maxBldgX = -Infinity;
+      for (let i = 0; i < bPos.count; i++) {
+        const x = bPos.getX(i);
+        if (x > maxBldgX) maxBldgX = x;
+      }
+      // Land building ends at x=0.25 -> (0.25 - 0.5) * 270 = -67.5 mm
+      expect(maxBldgX).toBeLessThan(-60);
+    } finally {
+      builtCutout.allExportGeometries.forEach((g) => g.dispose());
+    }
+
+    // Without water cutout: completely support-free (even bridges grounded to Z=0)
+    const builtSolid = buildUnifiedMapMeshes(
+      slopedGrid,
+      cityData,
+      frame,
+      { ...baseSettings, waterCutout: false },
+      SAMPLE_MAP_PAYLOAD.bounds
+    );
+    try {
+      const report = analyzePrintability(builtSolid);
+      expect(report.minZMm).toBe(0);
+      expect(report.nonBridgeOverhangTriangles).toBe(0);
+      expect(report.bridgeOverhangTriangles).toBe(0);
+      expect(report.hasBridgeSpansOverCutout).toBe(false);
+      expect(report.isSupportFreeNonBridge).toBe(true);
+    } finally {
+      builtSolid.allExportGeometries.forEach((g) => g.dispose());
+    }
+  });
+
+  it('gates POST /api/v1/admin/maps/printability to OPERATOR/ADMIN', async () => {
+    const { app, login } = await setupAppWithUsers();
+
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/admin/maps/printability',
+          payload: SAMPLE_MAP_PAYLOAD,
+        })
+      ).statusCode
+    ).toBe(401);
+
+    const custCookie = await login('customer@example.com', 'CustPass123!');
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/admin/maps/printability',
+          headers: { cookie: custCookie },
+          payload: SAMPLE_MAP_PAYLOAD,
+        })
+      ).statusCode
+    ).toBe(403);
+
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/printability',
+      headers: { cookie: adminCookie },
+      payload: SAMPLE_MAP_PAYLOAD,
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      printability: {
+        isSupportFreeNonBridge: boolean;
+        minZMm: number;
+        nonBridgeOverhangTriangles: number;
+        totalTriangles: number;
+      };
+    };
+    expect(body.printability.totalTriangles).toBeGreaterThan(0);
+    expect(body.printability.minZMm).toBe(0);
+    expect(body.printability.nonBridgeOverhangTriangles).toBe(0);
+    expect(body.printability.isSupportFreeNonBridge).toBe(true);
 
     await app.close();
   });

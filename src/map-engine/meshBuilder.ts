@@ -217,7 +217,8 @@ function createSlopedRoadRibbon(
   roadWidthMm: number,
   sampleZ: (nx: number, ny: number) => number,
   heightAboveMm: number,
-  sinkBelowMm = 0.5
+  sinkBelowMm = 0.5,
+  sampleBotZ?: (nx: number, ny: number) => number
 ): THREE.BufferGeometry | null {
   if (points.length < 2) return null;
   const halfW = roadWidthMm / 2;
@@ -257,9 +258,22 @@ function createSlopedRoadRibbon(
     const za = sampleZ(p0.x, p0.y);
     const zb = sampleZ(p1.x, p1.y);
     const zaTop = za + heightAboveMm;
-    const zaBot = Math.max(0.05, za - sinkBelowMm);
     const zbTop = zb + heightAboveMm;
-    const zbBot = Math.max(0.05, zb - sinkBelowMm);
+    const midX = (p0.x + p1.x) * 0.5;
+    const midY = (p0.y + p1.y) * 0.5;
+    const midBot = sampleBotZ ? sampleBotZ(midX, midY) : -1;
+    const zaBot =
+      sampleBotZ
+        ? midBot > 0
+          ? Math.max(0.25, za - sinkBelowMm)
+          : midBot
+        : Math.max(0.05, za - sinkBelowMm);
+    const zbBot =
+      sampleBotZ
+        ? midBot > 0
+          ? Math.max(0.25, zb - sinkBelowMm)
+          : midBot
+        : Math.max(0.05, zb - sinkBelowMm);
 
     const aLx = ax - ex + nx;
     const aLy = ay - ey + ny;
@@ -1170,10 +1184,30 @@ function buildUnifiedInternal(
   );
   baseGeometry.computeVertexNormals();
 
+  const hasCutout = Boolean(
+    settings.layers.water && settings.waterCutout && waterCutoutCells > 0
+  );
+
+  const isCentroidInWater = (polygon: NormalizedPoint[]): boolean => {
+    if (!hasCutout || polygon.length === 0) return false;
+    let cx = 0;
+    let cy = 0;
+    for (let i = 0; i < polygon.length; i++) {
+      cx += polygon[i].x;
+      cy += polygon[i].y;
+    }
+    cx /= polygon.length;
+    cy /= polygon.length;
+    return sampleWaterSdf(cx, cy) < 0;
+  };
+
   const parkParts: THREE.BufferGeometry[] = [];
   if (settings.layers.greenery && !hasElevation && cityData) {
     for (const p of cityData.parks) {
-      const g = createPolygonPrism(p.polygon, widthMm, heightMm, baseMm - 0.1, 0.45);
+      if (isCentroidInWater(p.polygon)) continue;
+      const zBottom = openShell ? baseMm - 0.1 : 0;
+      const depth = openShell ? 0.45 : baseMm + 0.35;
+      const g = createPolygonPrism(p.polygon, widthMm, heightMm, zBottom, depth);
       if (g) parkParts.push(g);
     }
   }
@@ -1190,7 +1224,7 @@ function buildUnifiedInternal(
         if (z < minZ) minZ = z;
         if (z > maxZ) maxZ = z;
       }
-      const zBottom = Math.max(0.05, minZ - 0.5);
+      const zBottom = openShell ? Math.max(0.05, minZ - 0.5) : 0;
       const topZ = (hasElevation ? maxZ * 0.15 + minZ * 0.85 : baseMm) + 0.72;
       const g = createPolygonPrism(
         w.polygon,
@@ -1202,6 +1236,7 @@ function buildUnifiedInternal(
       );
       if (g) waterParts.push(g);
     }
+    const waterLineBotZ = openShell ? undefined : () => 0;
     for (const wl of cityData.waterLines ?? []) {
       const wlW = wl.tier === 'river' ? 3.2 : wl.tier === 'canal' ? 2.2 : 1.4;
       const g = createSlopedRoadRibbon(
@@ -1211,7 +1246,8 @@ function buildUnifiedInternal(
         wlW,
         sampleZ,
         0.72,
-        0.55
+        0.55,
+        waterLineBotZ
       );
       if (g) waterParts.push(g);
     }
@@ -1221,9 +1257,56 @@ function buildUnifiedInternal(
 
   const roadParts: THREE.BufferGeometry[] = [];
   if (settings.layers.roads && cityData) {
-    const hasCutout = Boolean(
-      settings.layers.water && settings.waterCutout && waterCutoutCells > 0
-    );
+    const roadSampleBotZ = openShell
+      ? undefined
+      : !hasCutout
+        ? () => 0
+        : (nx: number, ny: number) =>
+            sampleWaterSdf(nx, ny) < 0 ? Math.max(0.25, sampleZ(nx, ny) - 0.45) : 0;
+
+    const splitAtWaterCrossings = (pts: NormalizedPoint[]): NormalizedPoint[] => {
+      if (!hasCutout || openShell || pts.length < 2) return pts;
+      const out: NormalizedPoint[] = [pts[0]];
+      const maxStep = 0.5 / Math.max(cellCols, cellRows);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const len = Math.hypot(b.x - a.x, b.y - a.y);
+        const n = Math.max(1, Math.ceil(len / maxStep));
+        let prevT = 0;
+        let prevIn = sampleWaterSdf(a.x, a.y) < 0;
+        for (let k = 1; k <= n; k++) {
+          const t = k / n;
+          const x = a.x + (b.x - a.x) * t;
+          const y = a.y + (b.y - a.y) * t;
+          const curIn = sampleWaterSdf(x, y) < 0;
+          if (curIn !== prevIn) {
+            let lo = prevT;
+            let hi = t;
+            for (let it = 0; it < 4; it++) {
+              const m = (lo + hi) * 0.5;
+              const mx = a.x + (b.x - a.x) * m;
+              const my = a.y + (b.y - a.y) * m;
+              if ((sampleWaterSdf(mx, my) < 0) === prevIn) {
+                lo = m;
+              } else {
+                hi = m;
+              }
+            }
+            const ct = (lo + hi) * 0.5;
+            out.push({
+              x: a.x + (b.x - a.x) * ct,
+              y: a.y + (b.y - a.y) * ct,
+            });
+          }
+          prevT = t;
+          prevIn = curIn;
+        }
+        out.push(b);
+      }
+      return out;
+    };
+
     for (const road of cityData.roads) {
       const roadW =
         road.tier === 'motorway'
@@ -1246,7 +1329,9 @@ function buildUnifiedInternal(
           0.0045,
           (roadW * 0.55) / Math.min(widthMm, heightMm)
         );
-        const resolvedPts = resolveRoadOverWater(road.points, landMargin);
+        const resolvedPts = splitAtWaterCrossings(
+          resolveRoadOverWater(road.points, landMargin)
+        );
         const g = createSlopedRoadRibbon(
           resolvedPts,
           widthMm,
@@ -1254,18 +1339,20 @@ function buildUnifiedInternal(
           roadW,
           sampleZ,
           roadH,
-          0.5
+          0.5,
+          roadSampleBotZ
         );
         if (g) roadParts.push(g);
       } else {
         const g = createSlopedRoadRibbon(
-          road.points,
+          splitAtWaterCrossings(road.points),
           widthMm,
           heightMm,
           roadW,
           sampleZ,
           roadH,
-          0.5
+          0.5,
+          roadSampleBotZ
         );
         if (g) roadParts.push(g);
       }
@@ -1278,7 +1365,7 @@ function buildUnifiedInternal(
         if (z < minZ) minZ = z;
         if (z > maxZ) maxZ = z;
       }
-      const zBottom = Math.max(0.25, minZ - 0.3);
+      const zBottom = !openShell && !hasCutout ? 0 : Math.max(0.25, minZ - 0.3);
       const topZ = maxZ + 1.55;
       const g = createPolygonPrism(
         br.polygon,
@@ -1305,6 +1392,7 @@ function buildUnifiedInternal(
       settings.buildingScale;
 
     for (const b of cityData.buildings) {
+      if (isCentroidInWater(b.polygon)) continue;
       let minZ = Infinity;
       let maxZ = -Infinity;
       for (const p of b.polygon) {
@@ -1316,7 +1404,7 @@ function buildUnifiedInternal(
         settings.maxReliefHeightMm * 1.15,
         Math.max(2.0, b.heightMeters * scaleFactor)
       );
-      const zBottom = Math.max(0.05, minZ - 0.6);
+      const zBottom = openShell ? Math.max(0.05, minZ - 0.6) : 0;
       const topZ = maxZ + hMm;
       const g = createPolygonPrism(
         b.polygon,
@@ -1356,7 +1444,7 @@ function buildUnifiedInternal(
         if (pts.length < 3) continue;
 
         const surfaceZ = sampleZ(nx, ny);
-        const zBottom = Math.max(0.25, surfaceZ - 0.6);
+        const zBottom = openShell ? Math.max(0.25, surfaceZ - 0.6) : 0;
         const topZ = surfaceZ + m.heightMm + 1.5;
         const shape = new THREE.Shape(pts);
         const extruded = new THREE.ExtrudeGeometry(shape, {

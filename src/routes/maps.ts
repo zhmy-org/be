@@ -17,6 +17,7 @@ import {
   buildUnifiedMapMeshes,
 } from '../map-engine/meshBuilder.js';
 import { fetchMapFeatures } from '../map-engine/overpass.js';
+import { analyzePrintability } from '../map-engine/printabilityCheck.js';
 import { buildWorkshopJobSpec, slugifyFilename } from '../map-engine/specExporter.js';
 import { buildBinaryStl } from '../map-engine/stlExporter.js';
 import { buildUnifiedSvg } from '../map-engine/svgExporter.js';
@@ -358,6 +359,69 @@ export async function registerMapRoutes(
       const preview = buildTier1Preview(terrainGrid, cityData, frame, settings, data.bounds);
       previewCache.set(previewKey, preview);
       return reply.code(200).send(preview);
+    }
+  );
+
+  app.post(
+    '/api/v1/admin/maps/printability',
+    {
+      preHandler: [requireRole(['ADMIN', 'OPERATOR'])],
+    },
+    async (request, reply) => {
+      const parsed = mapRequestSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: 'Invalid printability payload',
+          details: z.flattenError(parsed.error),
+        });
+      }
+
+      const data = parsed.data;
+      const frame = findFrameSize(data.frameSizeId);
+      const wood = findWoodFinish(data.woodFinishId);
+      const material = findReliefMaterial(data.reliefMaterialId);
+      if (!frame || !wood || !material) {
+        return reply
+          .code(400)
+          .send({ error: 'Unknown frameSizeId, woodFinishId, or reliefMaterialId' });
+      }
+
+      const settings: FabricationSettings = {
+        mode: data.mode,
+        frameSizeId: data.frameSizeId,
+        woodFinishId: data.woodFinishId,
+        reliefMaterialId: data.reliefMaterialId,
+        baseThicknessMm: data.baseThicknessMm,
+        maxReliefHeightMm: data.maxReliefHeightMm,
+        exaggeration: data.exaggeration,
+        smoothing: data.smoothing,
+        resolution: data.resolution,
+        contourLayers: data.contourLayers,
+        buildingScale: data.buildingScale,
+        plaqueTitle: data.plaqueTitle,
+        plaqueSubtitle: data.plaqueSubtitle,
+        layers: data.layers,
+        colorStyle: data.colorStyle,
+        waterCutout: data.waterCutout,
+        markers: data.markers,
+      };
+
+      const aspectRatio = frame.innerWidthMm / frame.innerHeightMm;
+      const { terrainGrid, cityData } = await fetchMapInputs(
+        data.bounds,
+        settings,
+        settings.resolution,
+        aspectRatio,
+        opts.offlineMapFallback
+      );
+
+      const built = buildUnifiedMapMeshes(terrainGrid, cityData, frame, settings, data.bounds);
+      try {
+        const printability = analyzePrintability(built);
+        return reply.code(200).send({ printability });
+      } finally {
+        built.allExportGeometries.forEach((g) => g.dispose());
+      }
     }
   );
 
