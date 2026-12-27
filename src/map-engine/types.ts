@@ -1,5 +1,17 @@
 export type MapMode = 'terrain' | 'city';
 export type ColorStyle = 'material' | 'natural';
+export type MarkerIconId = 'pin' | 'home' | 'heart' | 'star' | 'flag' | 'anchor';
+
+export interface MapMarker {
+  id: string;
+  icon: MarkerIconId;
+  lat: number;
+  lng: number;
+  color: string;
+  sizeMm: number;
+  heightMm: number;
+  label?: string;
+}
 
 export interface MapLayers {
   elevation: boolean;
@@ -68,6 +80,7 @@ export interface FabricationSettings {
   layers: MapLayers;
   colorStyle: ColorStyle;
   waterCutout: boolean;
+  markers?: MapMarker[];
 }
 
 export interface TerrainGrid {
@@ -160,5 +173,6 @@ export interface Tier1PreviewResponse {
     parks: Tier1PreviewLayer;
     roads: Tier1PreviewLayer;
     buildings: Tier1PreviewLayer;
+    markers: Tier1PreviewLayer;
   };
 }

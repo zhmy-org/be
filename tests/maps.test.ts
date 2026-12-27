@@ -428,6 +428,77 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     expect(explicitBridgeInWater).toBeGreaterThan(0);
   });
 
+  it('includes 3D-printable POI icon markers in Tier 1 preview, STL, SVG, and JSON exports (SIG-007)', async () => {
+    const { app, login } = await setupAppWithUsers();
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+    const markerPayload = {
+      ...SAMPLE_MAP_PAYLOAD,
+      markers: [
+        {
+          id: 'm-home',
+          icon: 'home' as const,
+          lat: 44.9,
+          lng: 21.418,
+          color: '#c83e37',
+          sizeMm: 14,
+          heightMm: 4.5,
+          label: 'Home',
+        },
+        {
+          id: 'm-heart',
+          icon: 'heart' as const,
+          lat: 44.896,
+          lng: 21.41,
+          color: '#d97706',
+          sizeMm: 12,
+          heightMm: 4,
+        },
+      ],
+    };
+
+    const prevRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie: adminCookie, 'accept-encoding': 'identity' },
+      payload: markerPayload,
+    });
+    expect(prevRes.statusCode).toBe(200);
+    const preview = prevRes.json() as Tier1PreviewResponse;
+    expect(preview.layers.markers.vertexCount).toBeGreaterThan(0);
+    expect(preview.layers.markers.colorsBase64).toBeTruthy();
+
+    const markerPos = decodeFloat32Base64(preview.layers.markers.positionsBase64);
+    let minZ = Infinity;
+    for (let i = 2; i < markerPos.length; i += 3) {
+      if (markerPos[i] < minZ) minZ = markerPos[i];
+    }
+    expect(minZ).toBeGreaterThan(0);
+
+    const svgRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: { ...markerPayload, format: 'svg' },
+    });
+    expect(svgRes.statusCode).toBe(200);
+    expect(svgRes.body).toContain('<g id="layer-markers"');
+    expect(svgRes.body).toContain('data-icon="home"');
+    expect(svgRes.body).toContain('data-icon="heart"');
+
+    const jsonRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: { ...markerPayload, format: 'json' },
+    });
+    expect(jsonRes.statusCode).toBe(200);
+    const spec = jsonRes.json() as { markers: Array<{ icon: string; insideBounds: boolean }> };
+    expect(spec.markers).toHaveLength(2);
+    expect(spec.markers.every((m) => m.insideBounds)).toBe(true);
+
+    await app.close();
+  });
+
   it('proxies place search via GET /api/v1/maps/search with caching (SIG-030)', async () => {
     const app = await buildApp({
       authRepo: new MemoryAuthRepository(),

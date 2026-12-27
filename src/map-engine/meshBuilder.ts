@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 import { calculatePriceRsd, findFrameSize, findReliefMaterial, findWoodFinish } from './catalog.js';
 import { smoothGrid } from './elevation.js';
+import { getMarkerIconOutline } from './markerIcons.js';
 import type {
   CityData,
   FabricationSettings,
   FrameSize,
+  GeoBounds,
   NormalizedPoint,
   TerrainGrid,
   Tier1PreviewLayer,
@@ -19,6 +21,7 @@ export interface UnifiedBuildResult {
   parksGeometry: THREE.BufferGeometry;
   roadsGeometry: THREE.BufferGeometry;
   buildingsGeometry: THREE.BufferGeometry;
+  markersGeometry: THREE.BufferGeometry;
   allExportGeometries: THREE.BufferGeometry[];
   normalizedHeights: Float32Array;
   width: number;
@@ -341,7 +344,8 @@ function buildUnifiedInternal(
   cityData: CityData | null,
   frame: FrameSize,
   settings: FabricationSettings,
-  openShell: boolean
+  openShell: boolean,
+  bounds?: GeoBounds
 ): UnifiedBuildResult {
   const widthMm = frame.innerWidthMm;
   const heightMm = frame.innerHeightMm;
@@ -1331,12 +1335,69 @@ function buildUnifiedInternal(
   const buildingsGeometry = mergeNonIndexedGeometries(buildingParts);
   buildingParts.forEach((g) => g.dispose());
 
+  // 3D-printable POI icon markers anchored cleanly onto sampleZ(nx, ny) (SIG-007)
+  const markerPositions: number[] = [];
+  const markerColors: number[] = [];
+  if (bounds && settings.markers && settings.markers.length > 0) {
+    const lonSpan = bounds.east - bounds.west;
+    const latSpan = bounds.north - bounds.south;
+    if (lonSpan > 0 && latSpan > 0) {
+      for (const m of settings.markers) {
+        const nx = (m.lng - bounds.west) / lonSpan;
+        const ny = (bounds.north - m.lat) / latSpan;
+        if (nx < 0 || nx > 1 || ny < 0 || ny > 1) continue;
+
+        const cx = (nx - 0.5) * widthMm;
+        const cy = (0.5 - ny) * heightMm;
+        const outline = getMarkerIconOutline(m.icon);
+        const pts = outline.map(
+          (p) => new THREE.Vector2(cx + p.x * m.sizeMm, cy + p.y * m.sizeMm)
+        );
+        if (pts.length < 3) continue;
+
+        const surfaceZ = sampleZ(nx, ny);
+        const zBottom = Math.max(0.25, surfaceZ - 0.6);
+        const topZ = surfaceZ + m.heightMm + 1.5;
+        const shape = new THREE.Shape(pts);
+        const extruded = new THREE.ExtrudeGeometry(shape, {
+          depth: Math.max(1.2, topZ - zBottom),
+          bevelEnabled: false,
+          curveSegments: 1,
+        });
+        extruded.translate(0, 0, zBottom);
+        const nonIdx = extruded.index ? extruded.toNonIndexed() : extruded;
+        const pos = nonIdx.getAttribute('position') as THREE.BufferAttribute;
+        const col = new THREE.Color(/^#[0-9a-fA-F]{6}$/.test(m.color) ? m.color : '#c83e37');
+        for (let i = 0; i < pos.count; i++) {
+          markerPositions.push(pos.getX(i), pos.getY(i), pos.getZ(i));
+          markerColors.push(col.r, col.g, col.b);
+        }
+        if (topZ > actualMaxZ) actualMaxZ = topZ;
+        if (nonIdx !== extruded) nonIdx.dispose();
+        extruded.dispose();
+      }
+    }
+  }
+  const markersGeometry = new THREE.BufferGeometry();
+  markersGeometry.setAttribute(
+    'position',
+    new THREE.BufferAttribute(new Float32Array(markerPositions), 3)
+  );
+  markersGeometry.setAttribute(
+    'color',
+    new THREE.BufferAttribute(new Float32Array(markerColors), 3)
+  );
+  if (markerPositions.length > 0) {
+    markersGeometry.computeVertexNormals();
+  }
+
   const allExportGeometries = [
     baseGeometry,
     waterGeometry,
     parksGeometry,
     roadsGeometry,
     buildingsGeometry,
+    markersGeometry,
   ];
 
   let triangles = 0;
@@ -1351,6 +1412,7 @@ function buildUnifiedInternal(
     parksGeometry,
     roadsGeometry,
     buildingsGeometry,
+    markersGeometry,
     allExportGeometries,
     normalizedHeights,
     width: cols,
@@ -1368,17 +1430,20 @@ export function buildUnifiedMapMeshes(
   terrainGrid: TerrainGrid | null,
   cityData: CityData | null,
   frame: FrameSize,
-  settings: FabricationSettings
+  settings: FabricationSettings,
+  bounds?: GeoBounds
 ): UnifiedBuildResult {
-  return buildUnifiedInternal(terrainGrid, cityData, frame, settings, false);
+  return buildUnifiedInternal(terrainGrid, cityData, frame, settings, false, bounds);
 }
 
 /**
  * Strips downward-facing bottom triangles (normal.z < -0.9) so preview overlays are open shells.
+ * Preserves optional per-vertex color attribute.
  */
 function stripBottomFaces(geom: THREE.BufferGeometry): THREE.BufferGeometry {
   const pos = geom.getAttribute('position') as THREE.BufferAttribute | undefined;
   if (!pos || pos.count < 3) return geom;
+  const col = geom.getAttribute('color') as THREE.BufferAttribute | undefined;
 
   const vA = new THREE.Vector3();
   const vB = new THREE.Vector3();
@@ -1388,6 +1453,7 @@ function stripBottomFaces(geom: THREE.BufferGeometry): THREE.BufferGeometry {
   const normal = new THREE.Vector3();
 
   const kept: number[] = [];
+  const keptCol: number[] = [];
   for (let i = 0; i + 2 < pos.count; i += 3) {
     vA.fromBufferAttribute(pos, i);
     vB.fromBufferAttribute(pos, i + 1);
@@ -1397,10 +1463,20 @@ function stripBottomFaces(geom: THREE.BufferGeometry): THREE.BufferGeometry {
     normal.crossVectors(ab, ac).normalize();
     if (normal.z < -0.9) continue;
     kept.push(vA.x, vA.y, vA.z, vB.x, vB.y, vB.z, vC.x, vC.y, vC.z);
+    if (col && col.count === pos.count) {
+      keptCol.push(
+        col.getX(i), col.getY(i), col.getZ(i),
+        col.getX(i + 1), col.getY(i + 1), col.getZ(i + 1),
+        col.getX(i + 2), col.getY(i + 2), col.getZ(i + 2)
+      );
+    }
   }
 
   const out = new THREE.BufferGeometry();
   out.setAttribute('position', new THREE.BufferAttribute(new Float32Array(kept), 3));
+  if (keptCol.length === kept.length && keptCol.length > 0) {
+    out.setAttribute('color', new THREE.BufferAttribute(new Float32Array(keptCol), 3));
+  }
   return out;
 }
 
@@ -1456,15 +1532,17 @@ export function buildTier1Preview(
   terrainGrid: TerrainGrid | null,
   cityData: CityData | null,
   frame: FrameSize,
-  settings: FabricationSettings
+  settings: FabricationSettings,
+  bounds?: GeoBounds
 ): Tier1PreviewResponse {
-  const built = buildUnifiedInternal(terrainGrid, cityData, frame, settings, true);
+  const built = buildUnifiedInternal(terrainGrid, cityData, frame, settings, true, bounds);
   const longestMm = Math.max(frame.innerWidthMm, frame.innerHeightMm);
 
   const waterOpen = stripBottomFaces(built.waterGeometry);
   const parksOpen = stripBottomFaces(built.parksGeometry);
   const roadsOpen = stripBottomFaces(built.roadsGeometry);
   const buildingsOpen = stripBottomFaces(built.buildingsGeometry);
+  const markersOpen = stripBottomFaces(built.markersGeometry);
 
   const layers = {
     base: encodeNormalizedLayer(built.baseGeometry, longestMm, true),
@@ -1472,6 +1550,7 @@ export function buildTier1Preview(
     parks: encodeNormalizedLayer(parksOpen, longestMm, false),
     roads: encodeNormalizedLayer(roadsOpen, longestMm, false),
     buildings: encodeNormalizedLayer(buildingsOpen, longestMm, false),
+    markers: encodeNormalizedLayer(markersOpen, longestMm, true),
   };
 
   const previewTriangles = Math.floor(
@@ -1479,7 +1558,8 @@ export function buildTier1Preview(
       layers.water.vertexCount +
       layers.parks.vertexCount +
       layers.roads.vertexCount +
-      layers.buildings.vertexCount) /
+      layers.buildings.vertexCount +
+      layers.markers.vertexCount) /
       3
   );
 
@@ -1489,6 +1569,7 @@ export function buildTier1Preview(
   parksOpen.dispose();
   roadsOpen.dispose();
   buildingsOpen.dispose();
+  markersOpen.dispose();
 
   const wood = findWoodFinish(settings.woodFinishId);
   const material = findReliefMaterial(settings.reliefMaterialId);

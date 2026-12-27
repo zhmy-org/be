@@ -1,4 +1,5 @@
-import type { CityData, FabricationSettings, FrameSize } from './types.js';
+import { getMarkerIconOutline } from './markerIcons.js';
+import type { CityData, FabricationSettings, FrameSize, GeoBounds } from './types.js';
 
 interface Segment {
   x1: number;
@@ -107,8 +108,9 @@ export function buildUnifiedSvg(params: {
   cityData: CityData | null;
   frame: FrameSize;
   settings: FabricationSettings;
+  bounds?: GeoBounds;
 }): string {
-  const { normalizedHeights, cols, rows, cityData, frame, settings } = params;
+  const { normalizedHeights, cols, rows, cityData, frame, settings, bounds } = params;
   const w = frame.innerWidthMm;
   const h = frame.innerHeightMm;
   const groups: string[] = [];
@@ -198,6 +200,34 @@ export function buildUnifiedSvg(params: {
       groups.push(
         `  <g id="layer-buildings" fill="#9ea4ac" stroke="#2f363d" stroke-width="0.22">\n${buildingsSvg}\n  </g>`
       );
+    }
+  }
+
+  if (bounds && settings.markers && settings.markers.length > 0) {
+    const lonSpan = bounds.east - bounds.west;
+    const latSpan = bounds.north - bounds.south;
+    if (lonSpan > 0 && latSpan > 0) {
+      const markerPolys: string[] = [];
+      for (const m of settings.markers) {
+        const nx = (m.lng - bounds.west) / lonSpan;
+        const ny = (bounds.north - m.lat) / latSpan;
+        if (nx < 0 || nx > 1 || ny < 0 || ny > 1) continue;
+        const cx = nx * w;
+        const cy = ny * h;
+        const outline = getMarkerIconOutline(m.icon);
+        const pts = outline
+          .map((p) => `${(cx + p.x * m.sizeMm).toFixed(2)},${(cy - p.y * m.sizeMm).toFixed(2)}`)
+          .join(' ');
+        const safeColor = /^#[0-9a-fA-F]{6}$/.test(m.color) ? m.color : '#c83e37';
+        markerPolys.push(
+          `    <polygon data-marker-id="${escapeXml(m.id)}" data-icon="${m.icon}" fill="${safeColor}" points="${pts}" />`
+        );
+      }
+      if (markerPolys.length > 0) {
+        groups.push(
+          `  <g id="layer-markers" fill="#c83e37" fill-opacity="0.88" stroke="#4a1613" stroke-width="0.28">\n${markerPolys.join('\n')}\n  </g>`
+        );
+      }
     }
   }
 

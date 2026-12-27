@@ -2,6 +2,8 @@ import { buildApp } from './app.js';
 import { MemoryAuthRepository } from './auth/memoryRepository.js';
 import { PrismaAuthRepository } from './auth/prismaRepository.js';
 import { loadConfig } from './config.js';
+import { MemoryOrderRepository } from './orders/memoryRepository.js';
+import { PrismaOrderRepository } from './orders/prismaRepository.js';
 import { seedBootstrapUsers } from './routes/auth.js';
 
 async function main(): Promise<void> {
@@ -10,6 +12,10 @@ async function main(): Promise<void> {
     config.authStore === 'prisma'
       ? new PrismaAuthRepository(config.databaseUrl)
       : new MemoryAuthRepository();
+  const orderRepo =
+    config.authStore === 'prisma'
+      ? new PrismaOrderRepository(config.databaseUrl)
+      : new MemoryOrderRepository();
 
   await seedBootstrapUsers(authRepo, [
     {
@@ -29,6 +35,7 @@ async function main(): Promise<void> {
   const app = await buildApp({
     config,
     authRepo,
+    orderRepo,
     logger: true,
   });
 

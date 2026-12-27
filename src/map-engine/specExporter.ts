@@ -75,6 +75,26 @@ export function buildWorkshopJobSpec(params: {
       estimatedPriceRsd: priceRsd,
       estimatedPriceEur: Math.round(priceRsd / 117.2),
     },
+    markers: (settings.markers ?? [])
+      .map((m) => {
+        const lonSpan = bounds.east - bounds.west;
+        const latSpan = bounds.north - bounds.south;
+        const nx = lonSpan > 0 ? (m.lng - bounds.west) / lonSpan : -1;
+        const ny = latSpan > 0 ? (bounds.north - m.lat) / latSpan : -1;
+        return {
+          id: m.id,
+          icon: m.icon,
+          lat: m.lat,
+          lng: m.lng,
+          xMm: Number((nx * frame.innerWidthMm).toFixed(2)),
+          yMm: Number((ny * frame.innerHeightMm).toFixed(2)),
+          sizeMm: m.sizeMm,
+          heightMm: m.heightMm,
+          color: m.color,
+          label: m.label ?? '',
+          insideBounds: nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1,
+        };
+      }),
   };
 
   return JSON.stringify(spec, null, 2);

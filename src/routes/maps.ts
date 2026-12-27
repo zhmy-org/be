@@ -72,6 +72,17 @@ const boundsSchema = z
     { message: `Bounding box exceeds maximum span of ${MAX_BBOX_SPAN_KM} km` }
   );
 
+const markerSchema = z.object({
+  id: z.string().min(1).max(64),
+  icon: z.enum(['pin', 'home', 'heart', 'star', 'flag', 'anchor']),
+  lat: z.number().finite().min(-85).max(85),
+  lng: z.number().finite().min(-180).max(180),
+  color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#c83e37'),
+  sizeMm: z.number().finite().min(6).max(32).default(14),
+  heightMm: z.number().finite().min(2).max(14).default(4.5),
+  label: z.string().max(40).optional(),
+});
+
 const mapRequestSchema = z.object({
   bounds: boundsSchema,
   mode: z.enum(['terrain', 'city']).default('terrain'),
@@ -96,6 +107,7 @@ const mapRequestSchema = z.object({
   }),
   colorStyle: z.enum(['material', 'natural']).default('natural'),
   waterCutout: z.boolean().default(false),
+  markers: z.array(markerSchema).max(5).default([]),
 });
 
 const exportRequestSchema = mapRequestSchema.extend({
@@ -139,6 +151,12 @@ function buildPreviewCacheKey(
     settings.layers.greenery ? 1 : 0,
     settings.layers.roads ? 1 : 0,
     settings.layers.buildings ? 1 : 0,
+    (settings.markers ?? [])
+      .map(
+        (m) =>
+          `${m.icon}:${m.lat.toFixed(5)}:${m.lng.toFixed(5)}:${m.color}:${m.sizeMm}:${m.heightMm}`
+      )
+      .join(','),
   ].join('|');
 }
 
@@ -318,6 +336,7 @@ export async function registerMapRoutes(
         layers: data.layers,
         colorStyle: data.colorStyle,
         waterCutout: data.waterCutout,
+        markers: data.markers,
       };
 
       const previewKey = buildPreviewCacheKey(data.bounds, settings, opts.offlineMapFallback);
@@ -336,7 +355,7 @@ export async function registerMapRoutes(
         opts.offlineMapFallback
       );
 
-      const preview = buildTier1Preview(terrainGrid, cityData, frame, settings);
+      const preview = buildTier1Preview(terrainGrid, cityData, frame, settings, data.bounds);
       previewCache.set(previewKey, preview);
       return reply.code(200).send(preview);
     }
@@ -381,6 +400,7 @@ export async function registerMapRoutes(
         layers: data.layers,
         colorStyle: data.colorStyle,
         waterCutout: data.waterCutout,
+        markers: data.markers,
       };
 
       const slug = slugifyFilename(settings.plaqueTitle || 'zmi-map');
@@ -410,7 +430,7 @@ export async function registerMapRoutes(
         opts.offlineMapFallback
       );
 
-      const built = buildUnifiedMapMeshes(terrainGrid, cityData, frame, settings);
+      const built = buildUnifiedMapMeshes(terrainGrid, cityData, frame, settings, data.bounds);
       try {
         if (data.format === 'stl') {
           const stlBuffer = buildBinaryStl(
@@ -442,6 +462,7 @@ export async function registerMapRoutes(
           cityData,
           frame,
           settings,
+          bounds: data.bounds,
         });
         return reply
           .header('Content-Disposition', `attachment; filename="${slug}.svg"`)
