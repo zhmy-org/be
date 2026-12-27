@@ -14,6 +14,9 @@ export interface AppConfig {
   seedAdminPassword: string;
   seedOperatorEmail: string;
   seedOperatorPassword: string;
+  seedCustomerEmail: string;
+  seedCustomerPassword: string;
+  disableDevSeed: boolean;
 }
 
 function parseBool(value: string | undefined, fallback: boolean): boolean {
@@ -68,5 +71,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     seedAdminPassword: env.SEED_ADMIN_PASSWORD ?? '',
     seedOperatorEmail: env.SEED_OPERATOR_EMAIL?.trim() ?? '',
     seedOperatorPassword: env.SEED_OPERATOR_PASSWORD ?? '',
+    seedCustomerEmail: env.SEED_CUSTOMER_EMAIL?.trim() ?? '',
+    seedCustomerPassword: env.SEED_CUSTOMER_PASSWORD ?? '',
+    disableDevSeed: parseBool(env.DISABLE_DEV_SEED, false),
   };
 }

@@ -8,12 +8,16 @@ import { MemoryAuthRepository } from './auth/memoryRepository.js';
 import { createSessionHook } from './auth/middleware.js';
 import type { AuthRepository } from './auth/repository.js';
 import { loadConfig, type AppConfig } from './config.js';
+import { MemoryOrderRepository } from './orders/memoryRepository.js';
+import type { OrderRepository } from './orders/repository.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerMapRoutes } from './routes/maps.js';
+import { registerOrderRoutes } from './routes/orders.js';
 
 export interface BuildAppOptions {
   config?: Partial<AppConfig>;
   authRepo?: AuthRepository;
+  orderRepo?: OrderRepository;
   offlineMapFallback?: boolean;
   loginRateLimitMax?: number;
   registerRateLimitMax?: number;
@@ -28,6 +32,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const baseConfig = loadConfig();
   const config: AppConfig = { ...baseConfig, ...options.config };
   const authRepo: AuthRepository = options.authRepo ?? new MemoryAuthRepository();
+  const orderRepo: OrderRepository = options.orderRepo ?? new MemoryOrderRepository();
 
   const app = Fastify({
     logger: options.logger ?? false,
@@ -96,10 +101,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     offlineMapFallback: options.offlineMapFallback ?? false,
   });
 
+  await registerOrderRoutes(app, {
+    orderRepo,
+    storeName: config.authStore,
+  });
+
   app.addHook('onClose', async () => {
     if (cleanupTimer) globalThis.clearInterval(cleanupTimer);
     if (authRepo.close) {
       await authRepo.close();
+    }
+    if (orderRepo.close) {
+      await orderRepo.close();
     }
   });
 
