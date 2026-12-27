@@ -213,6 +213,16 @@ const GREEN_LAND_COVER_SUBTYPES = new Set(['forest', 'grass', 'shrub', 'wetland'
 const SKIP_WATER_CLASSES = new Set(['swimming_pool']);
 const SKIP_WATERLINE_CLASSES = new Set(['drain', 'ditch']);
 
+export function makeOvertureFeatureDedupeKey(
+  rawId: string | null,
+  tileX: number,
+  tileY: number,
+  partIdx: number,
+  fallbackId: string
+): string {
+  return rawId ? `${rawId}-${tileX}-${tileY}-${partIdx}` : `${fallbackId}-${partIdx}`;
+}
+
 export interface OvertureFetchOptions {
   includeBuildings: boolean;
   includeMinorRoads?: boolean;
@@ -310,7 +320,7 @@ export async function fetchOvertureMapFeatures(
           for (let pi = 0; pi < polys.length; pi++) {
             const rings = polys[pi];
             if (rings.length === 0) continue;
-            const dedupeKey = rawId ? `${rawId}-${pi}` : `${fid}-${pi}`;
+            const dedupeKey = makeOvertureFeatureDedupeKey(rawId, t.x, t.y, pi, fid);
             if (seenBuildingIds.has(dedupeKey)) continue;
 
             const outer = stripClosingPoint(
@@ -387,7 +397,7 @@ export async function fetchOvertureMapFeatures(
         const fid = rawId ?? `${t.z}-${t.x}-${t.y}-seg-${i}`;
         const lines = f.loadGeometry();
         for (let li = 0; li < lines.length; li++) {
-          const dedupeKey = rawId ? `${rawId}-${li}` : `${fid}-${li}`;
+          const dedupeKey = makeOvertureFeatureDedupeKey(rawId, t.x, t.y, li, fid);
           if (seenRoadIds.has(dedupeKey)) continue;
 
           const pts = lines[li].map((pt) => {

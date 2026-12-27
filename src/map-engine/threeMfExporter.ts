@@ -24,12 +24,12 @@ function crc32(buf: Buffer): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-interface ZipEntry {
+export interface ZipEntry {
   name: string;
   data: Buffer;
 }
 
-function buildZipBuffer(entries: ZipEntry[]): Buffer {
+export function buildZipBuffer(entries: ZipEntry[]): Buffer {
   const localParts: Buffer[] = [];
   const centralParts: Buffer[] = [];
   let offset = 0;

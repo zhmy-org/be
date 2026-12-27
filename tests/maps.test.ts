@@ -1,4 +1,5 @@
 import { inflateRawSync } from 'node:zlib';
+import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { MemoryAuthRepository } from '../src/auth/memoryRepository.js';
@@ -17,7 +18,24 @@ import {
 } from '../src/map-engine/meshBuilder.js';
 import { analyzePrintability } from '../src/map-engine/printabilityCheck.js';
 import { assembleMultipolygonRings, buildOverpassQuery } from '../src/map-engine/overpass.js';
+import { makeOvertureFeatureDedupeKey } from '../src/map-engine/overtureProvider.js';
+import { splitNamedPartsIntoTiles } from '../src/map-engine/tileSplitter.js';
 import type { CityData, TerrainGrid, Tier1PreviewResponse } from '../src/map-engine/types.js';
+
+function unzipEntries(zip: Buffer): Map<string, Buffer> {
+  const entries = new Map<string, Buffer>();
+  let offset = 0;
+  while (offset + 30 <= zip.length && zip.readUInt32LE(offset) === 0x04034b50) {
+    const compSize = zip.readUInt32LE(offset + 18);
+    const nameLen = zip.readUInt16LE(offset + 26);
+    const extraLen = zip.readUInt16LE(offset + 28);
+    const name = zip.subarray(offset + 30, offset + 30 + nameLen).toString('utf8');
+    const dataStart = offset + 30 + nameLen + extraLen;
+    entries.set(name, inflateRawSync(zip.subarray(dataStart, dataStart + compSize)));
+    offset = dataStart + compSize;
+  }
+  return entries;
+}
 
 function extractCookie(setCookieHeader: string | string[] | undefined): string {
   const raw = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
@@ -1292,5 +1310,238 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     expect(printBody.printability.isSupportFreeNonBridge).toBe(true);
 
     await app.close();
+  });
+
+  it('clips non-bridge roads outside building footprints while preserving outside halves and bridges', () => {
+    const frame = findFrameSize('30x30')!;
+    const cityData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      water: [],
+      parks: [],
+      buildings: [
+        {
+          id: 'center-block',
+          heightMeters: 18,
+          polygon: [
+            { x: 0.4, y: 0.4 },
+            { x: 0.6, y: 0.4 },
+            { x: 0.6, y: 0.6 },
+            { x: 0.4, y: 0.6 },
+          ],
+        },
+      ],
+      roads: [
+        {
+          id: 'ground-road',
+          tier: 'primary',
+          isBridge: false,
+          points: [
+            { x: 0.1, y: 0.5 },
+            { x: 0.9, y: 0.5 },
+          ],
+        },
+        {
+          id: 'overpass-bridge',
+          tier: 'primary',
+          isBridge: true,
+          points: [
+            { x: 0.1, y: 0.45 },
+            { x: 0.9, y: 0.45 },
+          ],
+        },
+      ],
+      source: 'osm-overpass',
+    };
+
+    const built = buildUnifiedMapMeshes(
+      null,
+      cityData,
+      frame,
+      {
+        mode: 'city',
+        frameSizeId: '30x30',
+        woodFinishId: 'oak',
+        reliefMaterialId: 'pla-ivory',
+        baseThicknessMm: 1.8,
+        maxReliefHeightMm: 14,
+        exaggeration: 1.4,
+        smoothing: 1,
+        resolution: 64,
+        contourLayers: 8,
+        buildingScale: 1.0,
+        plaqueTitle: 'Clip Test',
+        plaqueSubtitle: '',
+        layers: {
+          elevation: false,
+          water: false,
+          greenery: false,
+          roads: true,
+          buildings: true,
+        },
+        colorStyle: 'material',
+        waterCutout: false,
+      },
+      SAMPLE_MAP_PAYLOAD.bounds
+    );
+    try {
+      const roadPos = built.roadsGeometry.getAttribute('position');
+      expect(roadPos.count).toBeGreaterThan(0);
+
+      // In 240x240mm coords: building spans X=[-24, 24], Y=[-24, 24]
+      // Ground road runs along y=0.5 -> Y=0; bridge runs along y=0.45 -> Y=+12
+      let groundInside = 0;
+      let groundWest = 0;
+      let groundEast = 0;
+      let bridgeInside = 0;
+
+      for (let i = 0; i < roadPos.count; i += 3) {
+        const minX = Math.min(roadPos.getX(i), roadPos.getX(i + 1), roadPos.getX(i + 2));
+        const maxX = Math.max(roadPos.getX(i), roadPos.getX(i + 1), roadPos.getX(i + 2));
+        const cy = (roadPos.getY(i) + roadPos.getY(i + 1) + roadPos.getY(i + 2)) / 3;
+        const overlapsBuildingX = maxX > -20 && minX < 20;
+        if (Math.abs(cy - 0) < 4) {
+          if (overlapsBuildingX) groundInside++;
+          if (minX < -28) groundWest++;
+          if (maxX > 28) groundEast++;
+        } else if (Math.abs(cy - 12) < 4) {
+          if (overlapsBuildingX) bridgeInside++;
+        }
+      }
+
+      expect(groundInside).toBe(0);
+      expect(groundWest).toBeGreaterThan(0);
+      expect(groundEast).toBeGreaterThan(0);
+      expect(bridgeInside).toBeGreaterThan(0);
+    } finally {
+      built.allExportGeometries.forEach((g) => g.dispose());
+    }
+  });
+
+  it('splits multi-plate exports along complementary 45-degree scarf planes into ZIP archives', async () => {
+    // Unit test on a 480x240x4mm (2x1) box centered at Z=[0, 4]
+    const frame2x1 = resolveFrameSize('54x30')!;
+    const box = new THREE.BoxGeometry(480, 240, 4);
+    box.translate(0, 0, 2);
+    const tiles = splitNamedPartsIntoTiles([{ name: 'Base', geometry: box }], frame2x1);
+    try {
+      expect(tiles).toHaveLength(2);
+      const leftPos = tiles[0].parts[0].geometry.getAttribute('position');
+      const rightPos = tiles[1].parts[0].geometry.getAttribute('position');
+      expect(leftPos.count).toBeGreaterThan(0);
+      expect(rightPos.count).toBeGreaterThan(0);
+
+      let lMinX = Infinity, lMaxX = -Infinity, lMinZ = Infinity, lMaxXAtTop = -Infinity, lMaxXAtBot = -Infinity;
+      for (let i = 0; i < leftPos.count; i++) {
+        const x = leftPos.getX(i);
+        const z = leftPos.getZ(i);
+        if (x < lMinX) lMinX = x;
+        if (x > lMaxX) lMaxX = x;
+        if (z < lMinZ) lMinZ = z;
+        if (z > 3.9 && x > lMaxXAtTop) lMaxXAtTop = x;
+        if (z < 0.1 && x > lMaxXAtBot) lMaxXAtBot = x;
+      }
+
+      let rMinX = Infinity, rMaxX = -Infinity, rMinZ = Infinity, rMinXAtTop = Infinity, rMinXAtBot = Infinity;
+      for (let i = 0; i < rightPos.count; i++) {
+        const x = rightPos.getX(i);
+        const z = rightPos.getZ(i);
+        if (x < rMinX) rMinX = x;
+        if (x > rMaxX) rMaxX = x;
+        if (z < rMinZ) rMinZ = z;
+        if (z > 3.9 && x < rMinXAtTop) rMinXAtTop = x;
+        if (z < 0.1 && x < rMinXAtBot) rMinXAtBot = x;
+      }
+
+      expect(Math.abs(lMinZ)).toBeLessThan(1e-3);
+      expect(Math.abs(rMinZ)).toBeLessThan(1e-3);
+      // Left plate (centered at x=-120) keeps x - z <= 0 -> at z=0: x=+120, at z=4: x=+124 (4mm scarf overhang!)
+      expect(Math.abs(lMaxXAtBot - 120)).toBeLessThan(0.05);
+      expect(Math.abs(lMaxXAtTop - 124)).toBeLessThan(0.05);
+      expect(Math.abs(lMinX - -120)).toBeLessThan(0.05);
+      // Right plate (centered at x=+120) keeps x - z >= 0 -> at z=0: x=-120, at z=4: x=-116 (exact mating bevel!)
+      expect(Math.abs(rMinXAtBot - -120)).toBeLessThan(0.05);
+      expect(Math.abs(rMinXAtTop - -116)).toBeLessThan(0.05);
+      expect(Math.abs(rMaxX - 120)).toBeLessThan(0.05);
+    } finally {
+      box.dispose();
+      for (const t of tiles) {
+        for (const p of t.parts) p.geometry.dispose();
+      }
+    }
+
+    // Integration tests via admin export endpoint
+    const { app, login } = await setupAppWithUsers();
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+
+    // 2x2 (54x54) 3MF export -> ZIP of 4 valid .3mf files + README-plates.txt
+    const zip3mfRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        frameSizeId: '54x54',
+        resolution: 48,
+        mapProvider: 'overpass',
+        format: '3mf',
+      },
+    });
+    expect(zip3mfRes.statusCode).toBe(200);
+    expect(String(zip3mfRes.headers['content-type'])).toContain('application/zip');
+    expect(String(zip3mfRes.headers['content-disposition'])).toContain('-plates-2x2-3mf.zip');
+
+    const outer3mf = unzipEntries(zip3mfRes.rawPayload);
+    expect(outer3mf.has('README-plates.txt')).toBe(true);
+    const threeMfNames = [...outer3mf.keys()].filter((k) => k.endsWith('.3mf'));
+    expect(threeMfNames).toHaveLength(4);
+
+    const c1r1 = outer3mf.get(threeMfNames.find((n) => n.endsWith('-plate-c1-r1.3mf'))!)!;
+    const inner3mf = unzipEntries(c1r1);
+    const modelXml = (inner3mf.get('3D/3dmodel.model') ?? Buffer.alloc(0)).toString('utf8');
+    expect(modelXml).toContain('name="Base"');
+    expect(modelXml).toContain('name="Roads"');
+    expect(modelXml).toContain('name="Buildings"');
+
+    // 2x1 (54x30) STL export -> ZIP of 2 valid binary .stl files + README-plates.txt
+    const zipStlRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        frameSizeId: '54x30',
+        resolution: 48,
+        mapProvider: 'overpass',
+        format: 'stl',
+      },
+    });
+    expect(zipStlRes.statusCode).toBe(200);
+    expect(String(zipStlRes.headers['content-type'])).toContain('application/zip');
+    expect(String(zipStlRes.headers['content-disposition'])).toContain('-plates-2x1-stl.zip');
+
+    const outerStl = unzipEntries(zipStlRes.rawPayload);
+    expect(outerStl.has('README-plates.txt')).toBe(true);
+    const stlNames = [...outerStl.keys()].filter((k) => k.endsWith('.stl'));
+    expect(stlNames).toHaveLength(2);
+    for (const name of stlNames) {
+      const buf = outerStl.get(name)!;
+      expect(buf.length).toBeGreaterThan(84);
+      const triCount = buf.readUInt32LE(80);
+      expect(triCount).toBeGreaterThan(0);
+      expect(buf.length).toBe(84 + triCount * 50);
+    }
+
+    await app.close();
+  });
+
+  it('keeps Overture feature halves across adjacent tiles via tile-scoped deduplication key', () => {
+    const kTileA = makeOvertureFeatureDedupeKey('uuid-123', 9123, 5912, 0, 'fallback-a');
+    const kTileB = makeOvertureFeatureDedupeKey('uuid-123', 9124, 5912, 0, 'fallback-b');
+    const kTileADup = makeOvertureFeatureDedupeKey('uuid-123', 9123, 5912, 0, 'fallback-a');
+    const kNoId = makeOvertureFeatureDedupeKey(null, 9123, 5912, 1, '14-9123-5912-seg-7');
+
+    expect(kTileA).not.toBe(kTileB);
+    expect(kTileA).toBe(kTileADup);
+    expect(kNoId).toBe('14-9123-5912-seg-7-1');
   });
 });

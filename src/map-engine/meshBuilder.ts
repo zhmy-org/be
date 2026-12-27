@@ -1475,6 +1475,158 @@ function buildUnifiedInternal(
   const waterGeometry = mergeNonIndexedGeometries(waterParts);
   waterParts.forEach((g) => g.dispose());
 
+  // Pre-index active building footprints into a 32x32 spatial hash grid so non-bridge roads
+  // are cleanly clipped outside building interiors (preventing overlap/under-building artifacts).
+  const activeBuildingBoxes: PolyBBox[] = [];
+  const BLDG_GRID_N = 32;
+  const bldgGrid: number[][] = [];
+  if (settings.layers.buildings && cityData && cityData.buildings.length > 0) {
+    for (let i = 0; i < BLDG_GRID_N * BLDG_GRID_N; i++) bldgGrid.push([]);
+    for (const b of cityData.buildings) {
+      if (isCentroidInWater(b.polygon)) continue;
+      if (isPolygonNearSocket(b.polygon)) continue;
+      if (b.polygon.length < 3) continue;
+      const box = toPolyBBox(b.polygon);
+      const idx = activeBuildingBoxes.length;
+      activeBuildingBoxes.push(box);
+      const gx0 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(box.minX * BLDG_GRID_N)));
+      const gx1 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(box.maxX * BLDG_GRID_N)));
+      const gy0 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(box.minY * BLDG_GRID_N)));
+      const gy1 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(box.maxY * BLDG_GRID_N)));
+      for (let gy = gy0; gy <= gy1; gy++) {
+        for (let gx = gx0; gx <= gx1; gx++) {
+          bldgGrid[gy * BLDG_GRID_N + gx].push(idx);
+        }
+      }
+    }
+  }
+
+  const clipPolylineOutsideBuildings = (pts: NormalizedPoint[]): NormalizedPoint[][] => {
+    if (activeBuildingBoxes.length === 0 || pts.length < 2) return [pts];
+
+    const stepNorm = Math.max(0.0005, 0.35 / Math.max(widthMm, heightMm));
+    const results: NormalizedPoint[][] = [];
+    let current: NormalizedPoint[] = [];
+
+    const collectCandidates = (minX: number, maxX: number, minY: number, maxY: number): number[] => {
+      const gx0 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(minX * BLDG_GRID_N)));
+      const gx1 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(maxX * BLDG_GRID_N)));
+      const gy0 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(minY * BLDG_GRID_N)));
+      const gy1 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(maxY * BLDG_GRID_N)));
+      const seen = new Set<number>();
+      const out: number[] = [];
+      for (let gy = gy0; gy <= gy1; gy++) {
+        for (let gx = gx0; gx <= gx1; gx++) {
+          const cell = bldgGrid[gy * BLDG_GRID_N + gx];
+          for (let i = 0; i < cell.length; i++) {
+            const bi = cell[i];
+            if (seen.has(bi)) continue;
+            seen.add(bi);
+            const bb = activeBuildingBoxes[bi];
+            if (bb.maxX >= minX && bb.minX <= maxX && bb.maxY >= minY && bb.minY <= maxY) {
+              out.push(bi);
+            }
+          }
+        }
+      }
+      return out;
+    };
+
+    const isInsideAny = (x: number, y: number, cands: number[]): boolean => {
+      for (let i = 0; i < cands.length; i++) {
+        if (pointInPolyBBox(x, y, activeBuildingBoxes[cands[i]])) return true;
+      }
+      return false;
+    };
+
+    const flushCurrent = () => {
+      if (current.length >= 2) {
+        let lenMm = 0;
+        for (let i = 0; i < current.length - 1; i++) {
+          lenMm += Math.hypot(
+            (current[i + 1].x - current[i].x) * widthMm,
+            (current[i + 1].y - current[i].y) * heightMm
+          );
+        }
+        if (lenMm >= 0.25) {
+          results.push(current);
+        }
+      }
+      current = [];
+    };
+
+    const startCandidates = collectCandidates(pts[0].x, pts[0].x, pts[0].y, pts[0].y);
+    let prevInside = startCandidates.length > 0 && isInsideAny(pts[0].x, pts[0].y, startCandidates);
+    if (!prevInside) {
+      current.push(pts[0]);
+    }
+
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const segMinX = Math.min(a.x, b.x);
+      const segMaxX = Math.max(a.x, b.x);
+      const segMinY = Math.min(a.y, b.y);
+      const segMaxY = Math.max(a.y, b.y);
+      const cands = collectCandidates(segMinX, segMaxX, segMinY, segMaxY);
+
+      if (cands.length === 0) {
+        if (prevInside) {
+          current.push(a);
+          prevInside = false;
+        }
+        current.push(b);
+        continue;
+      }
+
+      const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+      const steps = Math.max(1, Math.min(64, Math.ceil(segLen / stepNorm)));
+      let prevT = 0;
+
+      for (let k = 1; k <= steps; k++) {
+        const t = k / steps;
+        const x = a.x + (b.x - a.x) * t;
+        const y = a.y + (b.y - a.y) * t;
+        const curInside = isInsideAny(x, y, cands);
+
+        if (curInside !== prevInside) {
+          let lo = prevT;
+          let hi = t;
+          for (let it = 0; it < 4; it++) {
+            const m = (lo + hi) * 0.5;
+            const mx = a.x + (b.x - a.x) * m;
+            const my = a.y + (b.y - a.y) * m;
+            if (isInsideAny(mx, my, cands) === prevInside) {
+              lo = m;
+            } else {
+              hi = m;
+            }
+          }
+          const ct = (lo + hi) * 0.5;
+          const hitPt = {
+            x: a.x + (b.x - a.x) * ct,
+            y: a.y + (b.y - a.y) * ct,
+          };
+          if (!prevInside && curInside) {
+            current.push(hitPt);
+            flushCurrent();
+          } else {
+            current = [hitPt];
+          }
+          prevInside = curInside;
+        }
+        prevT = t;
+      }
+
+      if (!prevInside) {
+        current.push(b);
+      }
+    }
+
+    flushCurrent();
+    return results;
+  };
+
   const roadParts: THREE.BufferGeometry[] = [];
   if (settings.layers.roads && cityData) {
     const groundBotZ = openShell
@@ -1568,18 +1720,21 @@ function buildUnifiedInternal(
           (roadW * 0.55) / Math.min(widthMm, heightMm)
         );
         const resolvedPts = resolveRoadOverWater(road.points, landMargin);
-        const g = createSlopedRoadRibbon(
-          resolvedPts,
-          widthMm,
-          heightMm,
-          roadW,
-          sampleZ,
-          roadH,
-          0.5,
-          groundBotZ,
-          makeSkipRoadSeg
-        );
-        if (g) roadParts.push(g);
+        const clippedPolys = clipPolylineOutsideBuildings(resolvedPts);
+        for (const subPts of clippedPolys) {
+          const g = createSlopedRoadRibbon(
+            subPts,
+            widthMm,
+            heightMm,
+            roadW,
+            sampleZ,
+            roadH,
+            0.5,
+            groundBotZ,
+            makeSkipRoadSeg
+          );
+          if (g) roadParts.push(g);
+        }
       } else if (road.isBridge) {
         const g = createSlopedRoadRibbon(
           splitAtWaterCrossings(road.points),
@@ -1594,18 +1749,21 @@ function buildUnifiedInternal(
         );
         if (g) roadParts.push(g);
       } else {
-        const g = createSlopedRoadRibbon(
-          road.points,
-          widthMm,
-          heightMm,
-          roadW,
-          sampleZ,
-          roadH,
-          0.5,
-          groundBotZ,
-          makeSkipRoadSeg
-        );
-        if (g) roadParts.push(g);
+        const clippedPolys = clipPolylineOutsideBuildings(road.points);
+        for (const subPts of clippedPolys) {
+          const g = createSlopedRoadRibbon(
+            subPts,
+            widthMm,
+            heightMm,
+            roadW,
+            sampleZ,
+            roadH,
+            0.5,
+            groundBotZ,
+            makeSkipRoadSeg
+          );
+          if (g) roadParts.push(g);
+        }
       }
     }
     for (const br of cityData.bridges ?? []) {

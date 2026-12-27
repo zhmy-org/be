@@ -23,7 +23,8 @@ import { analyzePrintability } from '../map-engine/printabilityCheck.js';
 import { buildWorkshopJobSpec, slugifyFilename } from '../map-engine/specExporter.js';
 import { buildBinaryStl } from '../map-engine/stlExporter.js';
 import { buildUnifiedSvg } from '../map-engine/svgExporter.js';
-import { buildMultiPart3mf } from '../map-engine/threeMfExporter.js';
+import { buildMultiPart3mf, buildZipBuffer, type ThreeMfPart } from '../map-engine/threeMfExporter.js';
+import { buildPlatesReadme, splitNamedPartsIntoTiles } from '../map-engine/tileSplitter.js';
 import type {
   CityData,
   FabricationSettings,
@@ -52,7 +53,7 @@ const mapLayersSchema = z.object({
   water: z.boolean().default(true),
   greenery: z.boolean().default(true),
   roads: z.boolean().default(true),
-  buildings: z.boolean().default(false),
+  buildings: z.boolean().default(true),
 });
 
 const boundsSchema = z
@@ -89,7 +90,7 @@ const markerSchema = z.object({
 
 const mapRequestSchema = z.object({
   bounds: boundsSchema,
-  mode: z.enum(['terrain', 'city']).default('terrain'),
+  mode: z.enum(['terrain', 'city']).default('city'),
   frameSizeId: z.string().min(1).default('30x30'),
   woodFinishId: z.string().min(1).default('oak'),
   reliefMaterialId: z.string().min(1).default('pla-ivory'),
@@ -107,10 +108,10 @@ const mapRequestSchema = z.object({
     water: true,
     greenery: true,
     roads: true,
-    buildings: false,
+    buildings: true,
   }),
   colorStyle: z.enum(['material', 'natural']).default('natural'),
-  waterCutout: z.boolean().default(false),
+  waterCutout: z.boolean().default(true),
   markers: z.array(markerSchema).max(5).default([]),
   customPlatesX: z.number().int().min(1).max(8).optional(),
   customPlatesY: z.number().int().min(1).max(8).optional(),
@@ -566,6 +567,12 @@ export async function registerMapRoutes(
         opts.offlineMapFallback
       );
 
+      const cols = frame.platesX ?? 1;
+      const rows = frame.platesY ?? 1;
+      const isMultiPlate = cols > 1 || rows > 1;
+      const tileW = frame.innerWidthMm / cols;
+      const tileH = frame.innerHeightMm / rows;
+
       const built = buildUnifiedMapMeshes(
         terrainGrid,
         cityData,
@@ -580,48 +587,119 @@ export async function registerMapRoutes(
           const roadHex = fc >= 2 ? (settings.roadColorHex ?? material.roadHex) : material.hex;
           const bldgHex = fc >= 3 ? (settings.buildingColorHex ?? material.hex) : material.hex;
           const isNat = settings.colorStyle === 'natural';
-          const threeMfBuffer = buildMultiPart3mf(
-            [
-              { name: 'Base', geometry: built.baseGeometry, colorHex: material.hex },
-              {
-                name: 'Water',
-                geometry: built.waterGeometry,
-                colorHex: isNat ? '#2a7ab8' : material.hex,
-              },
-              {
-                name: 'Parks',
-                geometry: built.parksGeometry,
-                colorHex: isNat ? '#5a8f54' : material.hex,
-              },
-              {
-                name: 'Roads',
-                geometry: built.roadsGeometry,
-                colorHex: isNat ? '#5e646c' : roadHex,
-              },
-              {
-                name: 'Buildings',
-                geometry: built.buildingsGeometry,
-                colorHex: isNat ? '#9ea4ac' : bldgHex,
-              },
-              { name: 'Markers', geometry: built.markersGeometry, colorHex: '#c83e37' },
-            ],
-            `zmi_radionica-${slug}`
-          );
-          return reply
-            .header('Content-Disposition', `attachment; filename="${slug}.3mf"`)
-            .type('model/3mf')
-            .send(threeMfBuffer);
+          const parts: ThreeMfPart[] = [
+            { name: 'Base', geometry: built.baseGeometry, colorHex: material.hex },
+            {
+              name: 'Water',
+              geometry: built.waterGeometry,
+              colorHex: isNat ? '#2a7ab8' : material.hex,
+            },
+            {
+              name: 'Parks',
+              geometry: built.parksGeometry,
+              colorHex: isNat ? '#5a8f54' : material.hex,
+            },
+            {
+              name: 'Roads',
+              geometry: built.roadsGeometry,
+              colorHex: isNat ? '#5e646c' : roadHex,
+            },
+            {
+              name: 'Buildings',
+              geometry: built.buildingsGeometry,
+              colorHex: isNat ? '#9ea4ac' : bldgHex,
+            },
+            { name: 'Markers', geometry: built.markersGeometry, colorHex: '#c83e37' },
+          ];
+
+          if (!isMultiPlate) {
+            const threeMfBuffer = buildMultiPart3mf(parts, `zmi_radionica-${slug}`);
+            return reply
+              .header('Content-Disposition', `attachment; filename="${slug}.3mf"`)
+              .type('model/3mf')
+              .send(threeMfBuffer);
+          }
+
+          const tiles = splitNamedPartsIntoTiles(parts, frame);
+          try {
+            const zipEntries = tiles.map((tile) => ({
+              name: `${slug}-plate-c${tile.col + 1}-r${tile.row + 1}.3mf`,
+              data: buildMultiPart3mf(
+                tile.parts,
+                `zmi_radionica-${slug}-c${tile.col + 1}-r${tile.row + 1}`
+              ),
+            }));
+            zipEntries.push({
+              name: 'README-plates.txt',
+              data: Buffer.from(
+                buildPlatesReadme(slug, cols, rows, tileW, tileH, '3mf'),
+                'utf8'
+              ),
+            });
+            const zipBuffer = buildZipBuffer(zipEntries);
+            return reply
+              .header(
+                'Content-Disposition',
+                `attachment; filename="${slug}-plates-${cols}x${rows}-3mf.zip"`
+              )
+              .type('application/zip')
+              .send(zipBuffer);
+          } finally {
+            for (const tile of tiles) {
+              for (const tp of tile.parts) tp.geometry.dispose();
+            }
+          }
         }
 
         if (data.format === 'stl') {
-          const stlBuffer = buildBinaryStl(
-            built.allExportGeometries,
-            `zmi_radionica ${slug} (${frame.innerWidthMm}x${frame.innerHeightMm}mm)`
-          );
-          return reply
-            .header('Content-Disposition', `attachment; filename="${slug}.stl"`)
-            .type('application/octet-stream')
-            .send(stlBuffer);
+          if (!isMultiPlate) {
+            const stlBuffer = buildBinaryStl(
+              built.allExportGeometries,
+              `zmi_radionica ${slug} (${frame.innerWidthMm}x${frame.innerHeightMm}mm)`
+            );
+            return reply
+              .header('Content-Disposition', `attachment; filename="${slug}.stl"`)
+              .type('application/octet-stream')
+              .send(stlBuffer);
+          }
+
+          const parts: ThreeMfPart[] = [
+            { name: 'Base', geometry: built.baseGeometry },
+            { name: 'Water', geometry: built.waterGeometry },
+            { name: 'Parks', geometry: built.parksGeometry },
+            { name: 'Roads', geometry: built.roadsGeometry },
+            { name: 'Buildings', geometry: built.buildingsGeometry },
+            { name: 'Markers', geometry: built.markersGeometry },
+          ];
+          const tiles = splitNamedPartsIntoTiles(parts, frame);
+          try {
+            const zipEntries = tiles.map((tile) => ({
+              name: `${slug}-plate-c${tile.col + 1}-r${tile.row + 1}.stl`,
+              data: buildBinaryStl(
+                tile.parts.map((tp) => tp.geometry),
+                `zmi_radionica ${slug} plate c${tile.col + 1}-r${tile.row + 1} (${tileW}x${tileH}mm)`
+              ),
+            }));
+            zipEntries.push({
+              name: 'README-plates.txt',
+              data: Buffer.from(
+                buildPlatesReadme(slug, cols, rows, tileW, tileH, 'stl'),
+                'utf8'
+              ),
+            });
+            const zipBuffer = buildZipBuffer(zipEntries);
+            return reply
+              .header(
+                'Content-Disposition',
+                `attachment; filename="${slug}-plates-${cols}x${rows}-stl.zip"`
+              )
+              .type('application/zip')
+              .send(zipBuffer);
+          } finally {
+            for (const tile of tiles) {
+              for (const tp of tile.parts) tp.geometry.dispose();
+            }
+          }
         }
 
         if (data.format === 'png') {
