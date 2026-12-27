@@ -1257,7 +1257,8 @@ function buildUnifiedInternal(
 
   const roadParts: THREE.BufferGeometry[] = [];
   if (settings.layers.roads && cityData) {
-    const roadSampleBotZ = openShell
+    const groundBotZ = openShell ? undefined : () => 0;
+    const bridgeSampleBotZ = openShell
       ? undefined
       : !hasCutout
         ? () => 0
@@ -1329,9 +1330,7 @@ function buildUnifiedInternal(
           0.0045,
           (roadW * 0.55) / Math.min(widthMm, heightMm)
         );
-        const resolvedPts = splitAtWaterCrossings(
-          resolveRoadOverWater(road.points, landMargin)
-        );
+        const resolvedPts = resolveRoadOverWater(road.points, landMargin);
         const g = createSlopedRoadRibbon(
           resolvedPts,
           widthMm,
@@ -1340,10 +1339,10 @@ function buildUnifiedInternal(
           sampleZ,
           roadH,
           0.5,
-          roadSampleBotZ
+          groundBotZ
         );
         if (g) roadParts.push(g);
-      } else {
+      } else if (road.isBridge) {
         const g = createSlopedRoadRibbon(
           splitAtWaterCrossings(road.points),
           widthMm,
@@ -1352,7 +1351,19 @@ function buildUnifiedInternal(
           sampleZ,
           roadH,
           0.5,
-          roadSampleBotZ
+          bridgeSampleBotZ
+        );
+        if (g) roadParts.push(g);
+      } else {
+        const g = createSlopedRoadRibbon(
+          road.points,
+          widthMm,
+          heightMm,
+          roadW,
+          sampleZ,
+          roadH,
+          0.5,
+          groundBotZ
         );
         if (g) roadParts.push(g);
       }

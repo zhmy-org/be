@@ -823,6 +823,90 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     }
   });
 
+  it('grounds non-bridge lake causeway roads to Z=0 with zero bridge overhangs when no explicit bridges exist', () => {
+    const frame = findFrameSize('30x30')!;
+    const causewayCity: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      water: [
+        {
+          id: 'west-lake',
+          polygon: [
+            { x: 0.2, y: 0.2 },
+            { x: 0.48, y: 0.2 },
+            { x: 0.48, y: 0.8 },
+            { x: 0.2, y: 0.8 },
+          ],
+        },
+        {
+          id: 'east-lake',
+          polygon: [
+            { x: 0.52, y: 0.2 },
+            { x: 0.8, y: 0.2 },
+            { x: 0.8, y: 0.8 },
+            { x: 0.52, y: 0.8 },
+          ],
+        },
+      ],
+      parks: [],
+      buildings: [],
+      roads: [
+        {
+          id: 'causeway-road',
+          tier: 'residential',
+          isBridge: false,
+          points: [
+            { x: 0.485, y: 0.1 },
+            { x: 0.495, y: 0.35 },
+            { x: 0.505, y: 0.65 },
+            { x: 0.515, y: 0.9 },
+          ],
+        },
+      ],
+      source: 'osm-overpass',
+    };
+
+    const built = buildUnifiedMapMeshes(
+      null,
+      causewayCity,
+      frame,
+      {
+        mode: 'city',
+        frameSizeId: '30x30',
+        woodFinishId: 'oak',
+        reliefMaterialId: 'pla-ivory',
+        baseThicknessMm: 3.5,
+        maxReliefHeightMm: 14,
+        exaggeration: 1.4,
+        smoothing: 1,
+        resolution: 64,
+        contourLayers: 8,
+        buildingScale: 1.0,
+        plaqueTitle: 'Causeway Test',
+        plaqueSubtitle: '',
+        layers: {
+          elevation: false,
+          water: true,
+          greenery: false,
+          roads: true,
+          buildings: false,
+        },
+        colorStyle: 'natural',
+        waterCutout: true,
+      },
+      SAMPLE_MAP_PAYLOAD.bounds
+    );
+    try {
+      const report = analyzePrintability(built);
+      expect(report.minZMm).toBe(0);
+      expect(report.nonBridgeOverhangTriangles).toBe(0);
+      expect(report.bridgeOverhangTriangles).toBe(0);
+      expect(report.hasBridgeSpansOverCutout).toBe(false);
+      expect(report.isSupportFreeNonBridge).toBe(true);
+    } finally {
+      built.allExportGeometries.forEach((g) => g.dispose());
+    }
+  });
+
   it('gates POST /api/v1/admin/maps/printability to OPERATOR/ADMIN', async () => {
     const { app, login } = await setupAppWithUsers();
 
