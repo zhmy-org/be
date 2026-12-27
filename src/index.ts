@@ -17,10 +17,16 @@ async function main(): Promise<void> {
       ? new PrismaOrderRepository(config.databaseUrl)
       : new MemoryOrderRepository();
 
+  const autoSeedDev = config.authStore === 'memory' && !config.disableDevSeed;
+  const adminEmail = config.seedAdminEmail || (autoSeedDev ? 'admin@zmi.local' : '');
+  const adminPassword = config.seedAdminPassword || (autoSeedDev ? 'DevPass123!' : '');
+  const customerEmail = config.seedCustomerEmail || (autoSeedDev ? 'buyer@zmi.local' : '');
+  const customerPassword = config.seedCustomerPassword || (autoSeedDev ? 'DevPass123!' : '');
+
   await seedBootstrapUsers(authRepo, [
     {
-      email: config.seedAdminEmail,
-      password: config.seedAdminPassword,
+      email: adminEmail,
+      password: adminPassword,
       name: 'Workshop Admin',
       role: 'ADMIN',
     },
@@ -30,7 +36,19 @@ async function main(): Promise<void> {
       name: 'Workshop Operator',
       role: 'OPERATOR',
     },
+    {
+      email: customerEmail,
+      password: customerPassword,
+      name: 'Test Buyer',
+      role: 'CUSTOMER',
+    },
   ]);
+
+  if (autoSeedDev) {
+    console.info(
+      `[dev-seed] Seeded in-memory accounts: ${adminEmail} (ADMIN), ${customerEmail} (CUSTOMER)`
+    );
+  }
 
   const app = await buildApp({
     config,
