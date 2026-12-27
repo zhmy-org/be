@@ -1,6 +1,6 @@
 {
   "name": "@zhmy-workshop/be",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "žmi_radionica — Protected Backend API (Auth, Tier 1 Preview, Admin Map Exports)",
   "type": "module",
