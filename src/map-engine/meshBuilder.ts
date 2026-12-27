@@ -46,23 +46,41 @@ function mergeNonIndexedGeometries(
   }
 
   const normalized: THREE.BufferGeometry[] = [];
-  let totalFloats = 0;
+  let totalVerts = 0;
 
   for (const g of geometries) {
     const nonIdx = g.index ? g.toNonIndexed() : g;
     const pos = nonIdx.getAttribute('position');
     if (pos && pos.count >= 3) {
       normalized.push(nonIdx);
-      totalFloats += pos.count * 3;
+      totalVerts += pos.count;
     }
   }
 
-  const mergedPositions = new Float32Array(totalFloats);
-  let offset = 0;
+  const mergedPositions = new Float32Array(totalVerts * 3);
+  const mergedShellIds = new Uint32Array(totalVerts);
+  let posOffset = 0;
+  let vertOffset = 0;
+  let nextShellId = 0;
+
   for (const g of normalized) {
     const pos = g.getAttribute('position') as THREE.BufferAttribute;
-    mergedPositions.set(pos.array as Float32Array, offset);
-    offset += pos.count * 3;
+    const localShell = g.getAttribute('shellId') as THREE.BufferAttribute | undefined;
+    mergedPositions.set(pos.array as Float32Array, posOffset);
+    if (localShell) {
+      let maxLocal = 0;
+      for (let i = 0; i < pos.count; i++) {
+        const val = Math.max(0, Math.round(localShell.getX(i)));
+        mergedShellIds[vertOffset + i] = nextShellId + val;
+        if (val > maxLocal) maxLocal = val;
+      }
+      nextShellId += maxLocal + 1;
+    } else {
+      mergedShellIds.fill(nextShellId, vertOffset, vertOffset + pos.count);
+      nextShellId += 1;
+    }
+    posOffset += pos.count * 3;
+    vertOffset += pos.count;
     if (!geometries.includes(g)) {
       g.dispose();
     }
@@ -70,8 +88,32 @@ function mergeNonIndexedGeometries(
 
   const out = new THREE.BufferGeometry();
   out.setAttribute('position', new THREE.BufferAttribute(mergedPositions, 3));
+  out.setAttribute('shellId', new THREE.BufferAttribute(mergedShellIds, 1));
   out.computeVertexNormals();
   return out;
+}
+
+function signedAreaVec2(pts: THREE.Vector2[]): number {
+  let area2 = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    area2 += a.x * b.y - b.x * a.y;
+  }
+  return area2;
+}
+
+function pointInVec2Ring(pt: THREE.Vector2, ring: THREE.Vector2[]): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i].x;
+    const yi = ring[i].y;
+    const xj = ring[j].x;
+    const yj = ring[j].y;
+    const hit = yi > pt.y !== yj > pt.y && pt.x < ((xj - xi) * (pt.y - yi)) / (yj - yi + 1e-12) + xi;
+    if (hit) inside = !inside;
+  }
+  return inside;
 }
 
 function createPolygonPrism(
@@ -97,34 +139,108 @@ function createPolygonPrism(
     if (out.length >= 2 && out[0].distanceTo(out[out.length - 1]) < 0.15) {
       out.pop();
     }
+    // Remove consecutive collinear vertices that can trigger degenerate earcut/side walls
+    let changed = true;
+    while (changed && out.length >= 3) {
+      changed = false;
+      const next: THREE.Vector2[] = [];
+      for (let i = 0; i < out.length; i++) {
+        const a = out[(i + out.length - 1) % out.length];
+        const b = out[i];
+        const c = out[(i + 1) % out.length];
+        const abx = b.x - a.x;
+        const aby = b.y - a.y;
+        const bcx = c.x - b.x;
+        const bcy = c.y - b.y;
+        const cross = Math.abs(abx * bcy - aby * bcx);
+        const lenProd = Math.hypot(abx, aby) * Math.hypot(bcx, bcy);
+        if (lenProd < 1e-8 || cross < 2e-3 * lenProd) {
+          changed = true;
+          continue;
+        }
+        next.push(b);
+      }
+      if (changed) {
+        out.length = 0;
+        out.push(...next);
+      }
+    }
     return out;
+  };
+
+  const isPrismWatertight = (geom: THREE.BufferGeometry): boolean => {
+    const pos = geom.getAttribute('position') as THREE.BufferAttribute | undefined;
+    if (!pos || pos.count < 12) return false;
+    const arr = pos.array as ArrayLike<number>;
+    const edgeCounts = new Map<string, number>();
+    const q = (v: number) => Math.round(v * 1000);
+    const vk = (x: number, y: number, z: number) => `${q(x)},${q(y)},${q(z)}`;
+    for (let t = 0; t < Math.floor(pos.count / 3); t++) {
+      const i = t * 9;
+      const a = vk(arr[i], arr[i + 1], arr[i + 2]);
+      const b = vk(arr[i + 3], arr[i + 4], arr[i + 5]);
+      const c = vk(arr[i + 6], arr[i + 7], arr[i + 8]);
+      if (a === b || b === c || a === c) continue;
+      for (const [u, v] of [
+        [a, b],
+        [b, c],
+        [c, a],
+      ]) {
+        const uk = u < v ? `${u}|${v}` : `${v}|${u}`;
+        edgeCounts.set(uk, (edgeCounts.get(uk) ?? 0) + 1);
+      }
+    }
+    if (edgeCounts.size === 0) return false;
+    for (const cnt of edgeCounts.values()) {
+      if (cnt !== 2) return false;
+    }
+    return true;
   };
 
   const pts = toCleanVec2(polygon);
   if (pts.length < 3) return null;
 
-  let area2 = 0;
-  for (let i = 0; i < pts.length; i++) {
-    const a = pts[i];
-    const b = pts[(i + 1) % pts.length];
-    area2 += a.x * b.y - b.x * a.y;
-  }
+  let area2 = signedAreaVec2(pts);
   if (Math.abs(area2) < 0.25) return null;
+  if (area2 < 0) {
+    pts.reverse();
+    area2 = -area2;
+  }
 
-  const shape = new THREE.Shape(pts);
-  if (holes && holes.length > 0) {
-    for (const holeRing of holes) {
-      const holePts = toCleanVec2(holeRing);
-      if (holePts.length >= 3) {
-        shape.holes.push(new THREE.Path(holePts));
+  const extrudeWithHoles = (withHoles: boolean): THREE.BufferGeometry => {
+    const shape = new THREE.Shape(pts);
+    if (withHoles && holes && holes.length > 0) {
+      for (const holeRing of holes) {
+        const holePts = toCleanVec2(holeRing);
+        if (holePts.length < 3) continue;
+        const holeArea2 = signedAreaVec2(holePts);
+        if (Math.abs(holeArea2) < 0.25) continue;
+        if (holeArea2 > 0) holePts.reverse();
+        if (holePts.every((hp) => pointInVec2Ring(hp, pts))) {
+          shape.holes.push(new THREE.Path(holePts));
+        }
       }
     }
+    return new THREE.ExtrudeGeometry(shape, {
+      depth,
+      bevelEnabled: false,
+      curveSegments: 1,
+    });
+  };
+
+  let geom = extrudeWithHoles(true);
+  if (!isPrismWatertight(geom)) {
+    geom.dispose();
+    if (holes && holes.length > 0) {
+      geom = extrudeWithHoles(false);
+      if (!isPrismWatertight(geom)) {
+        geom.dispose();
+        return null;
+      }
+    } else {
+      return null;
+    }
   }
-  const geom = new THREE.ExtrudeGeometry(shape, {
-    depth,
-    bevelEnabled: false,
-    curveSegments: 1,
-  });
   geom.translate(0, 0, zBottom);
   return geom;
 }
@@ -229,6 +345,9 @@ function createSlopedRoadRibbon(
   if (points.length < 2) return null;
   const halfW = roadWidthMm / 2;
   const segTris: number[] = [];
+  const segShellIds: number[] = [];
+  const localSeenSegs = new Set<string>();
+  let nextSegShell = 0;
 
   const pushTri = (
     ax: number,
@@ -239,9 +358,11 @@ function createSlopedRoadRibbon(
     bz: number,
     cx: number,
     cy: number,
-    cz: number
+    cz: number,
+    sid: number
   ) => {
     segTris.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    segShellIds.push(sid, sid, sid);
   };
 
   for (let i = 0; i < points.length - 1; i++) {
@@ -255,6 +376,11 @@ function createSlopedRoadRibbon(
     const dy = by - ay;
     const len = Math.hypot(dx, dy);
     if (len < 0.2) continue;
+    const ka = `${Math.round(ax * 20)},${Math.round(ay * 20)}`;
+    const kb = `${Math.round(bx * 20)},${Math.round(by * 20)}`;
+    const segKey = ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+    if (localSeenSegs.has(segKey)) continue;
+    localSeenSegs.add(segKey);
     if (skipSegment && skipSegment(ax, ay, bx, by)) continue;
 
     const nx = (-dy / len) * halfW;
@@ -290,24 +416,26 @@ function createSlopedRoadRibbon(
     const bLy = by + ey + ny;
     const bRx = bx + ex - nx;
     const bRy = by + ey - ny;
+    const sid = nextSegShell++;
 
-    pushTri(aLx, aLy, zaTop, aRx, aRy, zaTop, bRx, bRy, zbTop);
-    pushTri(aLx, aLy, zaTop, bRx, bRy, zbTop, bLx, bLy, zbTop);
-    pushTri(aLx, aLy, zaBot, bRx, bRy, zbBot, aRx, aRy, zaBot);
-    pushTri(aLx, aLy, zaBot, bLx, bLy, zbBot, bRx, bRy, zbBot);
-    pushTri(aLx, aLy, zaTop, bLx, bLy, zbTop, bLx, bLy, zbBot);
-    pushTri(aLx, aLy, zaTop, bLx, bLy, zbBot, aLx, aLy, zaBot);
-    pushTri(aRx, aRy, zaTop, aRx, aRy, zaBot, bRx, bRy, zbBot);
-    pushTri(aRx, aRy, zaTop, bRx, bRy, zbBot, bRx, bRy, zbTop);
-    pushTri(aLx, aLy, zaTop, aLx, aLy, zaBot, aRx, aRy, zaBot);
-    pushTri(aLx, aLy, zaTop, aRx, aRy, zaBot, aRx, aRy, zaTop);
-    pushTri(bLx, bLy, zbTop, bRx, bRy, zbBot, bLx, bLy, zbBot);
-    pushTri(bLx, bLy, zbTop, bRx, bRy, zbTop, bRx, bRy, zbBot);
+    pushTri(aLx, aLy, zaTop, aRx, aRy, zaTop, bRx, bRy, zbTop, sid);
+    pushTri(aLx, aLy, zaTop, bRx, bRy, zbTop, bLx, bLy, zbTop, sid);
+    pushTri(aLx, aLy, zaBot, bRx, bRy, zbBot, aRx, aRy, zaBot, sid);
+    pushTri(aLx, aLy, zaBot, bLx, bLy, zbBot, bRx, bRy, zbBot, sid);
+    pushTri(aLx, aLy, zaTop, bLx, bLy, zbTop, bLx, bLy, zbBot, sid);
+    pushTri(aLx, aLy, zaTop, bLx, bLy, zbBot, aLx, aLy, zaBot, sid);
+    pushTri(aRx, aRy, zaTop, aRx, aRy, zaBot, bRx, bRy, zbBot, sid);
+    pushTri(aRx, aRy, zaTop, bRx, bRy, zbBot, bRx, bRy, zbTop, sid);
+    pushTri(aLx, aLy, zaTop, aLx, aLy, zaBot, aRx, aRy, zaBot, sid);
+    pushTri(aLx, aLy, zaTop, aRx, aRy, zaBot, aRx, aRy, zaTop, sid);
+    pushTri(bLx, bLy, zbTop, bRx, bRy, zbBot, bLx, bLy, zbBot, sid);
+    pushTri(bLx, bLy, zbTop, bRx, bRy, zbTop, bRx, bRy, zbBot, sid);
   }
 
   if (segTris.length === 0) return null;
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(segTris), 3));
+  geom.setAttribute('shellId', new THREE.BufferAttribute(new Uint32Array(segShellIds), 1));
   geom.computeVertexNormals();
   return geom;
 }
@@ -1629,6 +1757,15 @@ function buildUnifiedInternal(
 
   const roadParts: THREE.BufferGeometry[] = [];
   if (settings.layers.roads && cityData) {
+    const seenRoadSegs = new Set<string>();
+    const markAndCheckDupRoadSeg = (ax: number, ay: number, bx: number, by: number): boolean => {
+      const ka = `${Math.round(ax * 20)},${Math.round(ay * 20)}`;
+      const kb = `${Math.round(bx * 20)},${Math.round(by * 20)}`;
+      const key = ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+      if (seenRoadSegs.has(key)) return true;
+      seenRoadSegs.add(key);
+      return false;
+    };
     const groundBotZ = openShell
       ? undefined
       : multiPartMode
@@ -1701,19 +1838,19 @@ function buildUnifiedInternal(
             : road.tier === 'secondary'
               ? 1.25
               : 1.05;
-      const makeSkipRoadSeg =
-        markerSockets.length === 0
-          ? undefined
-          : (ax: number, ay: number, bx: number, by: number): boolean => {
-              const clearR = socketRadiusMm + roadW * 0.35;
-              const clearRSq = clearR * clearR;
-              for (const sock of markerSockets) {
-                if (distToSegSq(sock.cx, sock.cy, ax, ay, bx, by) < clearRSq) {
-                  return true;
-                }
-              }
-              return false;
-            };
+      const makeSkipRoadSeg = (ax: number, ay: number, bx: number, by: number): boolean => {
+        if (!road.isBridge && markAndCheckDupRoadSeg(ax, ay, bx, by)) return true;
+        if (markerSockets.length > 0) {
+          const clearR = socketRadiusMm + roadW * 0.35;
+          const clearRSq = clearR * clearR;
+          for (const sock of markerSockets) {
+            if (distToSegSq(sock.cx, sock.cy, ax, ay, bx, by) < clearRSq) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
       if (hasCutout && !road.isBridge) {
         const landMargin = Math.min(
           0.0045,
@@ -1847,6 +1984,8 @@ function buildUnifiedInternal(
   // STL exports omit markersGeometry when markerMount === 'socket' (sockets cut in base, pins exported via pins-stl).
   const markerPositions: number[] = [];
   const markerColors: number[] = [];
+  const markerShellIds: number[] = [];
+  let nextMarkerShell = 0;
   if (
     (openShell || markerMount === 'raised') &&
     bounds &&
@@ -1886,9 +2025,11 @@ function buildUnifiedInternal(
         const nonIdx = extruded.index ? extruded.toNonIndexed() : extruded;
         const pos = nonIdx.getAttribute('position') as THREE.BufferAttribute;
         const col = new THREE.Color(/^#[0-9a-fA-F]{6}$/.test(m.color) ? m.color : '#c83e37');
+        const sid = nextMarkerShell++;
         for (let i = 0; i < pos.count; i++) {
           markerPositions.push(pos.getX(i), pos.getY(i), pos.getZ(i));
           markerColors.push(col.r, col.g, col.b);
+          markerShellIds.push(sid);
         }
         if (topZ > actualMaxZ) actualMaxZ = topZ;
         if (nonIdx !== extruded) nonIdx.dispose();
@@ -1906,6 +2047,10 @@ function buildUnifiedInternal(
     new THREE.BufferAttribute(new Float32Array(markerColors), 3)
   );
   if (markerPositions.length > 0) {
+    markersGeometry.setAttribute(
+      'shellId',
+      new THREE.BufferAttribute(new Uint32Array(markerShellIds), 1)
+    );
     markersGeometry.computeVertexNormals();
   }
 

@@ -113,16 +113,18 @@ function serializeMeshObject(
     const pos = geom.getAttribute('position') as THREE.BufferAttribute | undefined;
     if (!pos || pos.count < 3) return null;
 
+    const shellAttr = geom.getAttribute('shellId') as THREE.BufferAttribute | undefined;
     const arr = pos.array as ArrayLike<number>;
     const vertMap = new Map<string, number>();
+    const seenTris = new Set<string>();
     const verticesXml: string[] = [];
     const trianglesXml: string[] = [];
 
-    const addVertex = (x: number, y: number, z: number): number => {
+    const addVertex = (sid: number, x: number, y: number, z: number): number => {
       const qx = Math.round(x * 1000);
       const qy = Math.round(y * 1000);
       const qz = Math.round(z * 1000);
-      const key = `${qx},${qy},${qz}`;
+      const key = `${sid}:${qx},${qy},${qz}`;
       const existing = vertMap.get(key);
       if (existing !== undefined) return existing;
       const idx = verticesXml.length;
@@ -136,10 +138,19 @@ function serializeMeshObject(
     const triCount = Math.floor(pos.count / 3);
     for (let t = 0; t < triCount; t++) {
       const i = t * 9;
-      const v1 = addVertex(arr[i], arr[i + 1], arr[i + 2]);
-      const v2 = addVertex(arr[i + 3], arr[i + 4], arr[i + 5]);
-      const v3 = addVertex(arr[i + 6], arr[i + 7], arr[i + 8]);
+      const sid = shellAttr ? Math.round(shellAttr.getX(t * 3)) : 0;
+      const v1 = addVertex(sid, arr[i], arr[i + 1], arr[i + 2]);
+      const v2 = addVertex(sid, arr[i + 3], arr[i + 4], arr[i + 5]);
+      const v3 = addVertex(sid, arr[i + 6], arr[i + 7], arr[i + 8]);
       if (v1 === v2 || v2 === v3 || v1 === v3) continue;
+
+      let triKey: string;
+      if (v1 < v2 && v1 < v3) triKey = `${v1},${v2},${v3}`;
+      else if (v2 < v1 && v2 < v3) triKey = `${v2},${v3},${v1}`;
+      else triKey = `${v3},${v1},${v2}`;
+      if (seenTris.has(triKey)) continue;
+      seenTris.add(triKey);
+
       trianglesXml.push(`<triangle v1="${v1}" v2="${v2}" v3="${v3}" />`);
     }
 

@@ -62,6 +62,78 @@ function pointInLoop2D(pt: THREE.Vector2, loop: THREE.Vector2[]): boolean {
   return inside;
 }
 
+function simplifyLoopWithEdgeChains(rawPts: THREE.Vector2[]): {
+  pts: THREE.Vector2[];
+  edgeChains: Map<string, THREE.Vector2[]>;
+} {
+  const edgeChains = new Map<string, THREE.Vector2[]>();
+  const cleaned: THREE.Vector2[] = [];
+  for (const p of rawPts) {
+    const prev = cleaned[cleaned.length - 1];
+    if (!prev || p.distanceTo(prev) > 1e-4) {
+      cleaned.push(p);
+    }
+  }
+  if (cleaned.length >= 2 && cleaned[0].distanceTo(cleaned[cleaned.length - 1]) <= 1e-4) {
+    cleaned.pop();
+  }
+  if (cleaned.length < 3) {
+    return { pts: [], edgeChains };
+  }
+
+  const n = cleaned.length;
+  const isCorner = new Uint8Array(n);
+  let firstCorner = -1;
+  let cornerCount = 0;
+
+  for (let i = 0; i < n; i++) {
+    const a = cleaned[(i + n - 1) % n];
+    const b = cleaned[i];
+    const c = cleaned[(i + 1) % n];
+    const abx = b.x - a.x;
+    const aby = b.y - a.y;
+    const bcx = c.x - b.x;
+    const bcy = c.y - b.y;
+    const lenAB = Math.hypot(abx, aby);
+    const lenBC = Math.hypot(bcx, bcy);
+    const cross = Math.abs(abx * bcy - aby * bcx);
+    if (lenAB > 1e-5 && lenBC > 1e-5 && cross > 1e-4 * lenAB * lenBC) {
+      isCorner[i] = 1;
+      if (firstCorner === -1) firstCorner = i;
+      cornerCount++;
+    }
+  }
+
+  if (cornerCount < 3 || firstCorner === -1) {
+    return { pts: [], edgeChains };
+  }
+
+  const simplified: THREE.Vector2[] = [];
+  let prevCornerPt = cleaned[firstCorner];
+  simplified.push(prevCornerPt);
+  let midRun: THREE.Vector2[] = [];
+
+  for (let step = 1; step <= n; step++) {
+    const idx = (firstCorner + step) % n;
+    const pt = cleaned[idx];
+    if (isCorner[idx] === 1) {
+      if (midRun.length > 0) {
+        const key = `${quantKey2D(prevCornerPt.x, prevCornerPt.y)}->${quantKey2D(pt.x, pt.y)}`;
+        edgeChains.set(key, midRun);
+        midRun = [];
+      }
+      if (step < n) {
+        simplified.push(pt);
+        prevCornerPt = pt;
+      }
+    } else {
+      midRun.push(pt);
+    }
+  }
+
+  return { pts: simplified, edgeChains };
+}
+
 function makeEmptyGeometry(): THREE.BufferGeometry {
   const empty = new THREE.BufferGeometry();
   empty.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
@@ -71,7 +143,8 @@ function makeEmptyGeometry(): THREE.BufferGeometry {
 /**
  * Clips a closed (or mostly closed) 3D mesh against the half-space:
  *   nx * x + ny * y + nz * z <= d
- * and stitches closed cross-section loops with watertight earcut caps facing +n.
+ * Shell-aware: when a `shellId` attribute is present, each solid shell is clipped and
+ * capped independently so touching row-houses / road segments never tangle cap loops.
  */
 export function clipGeometryByPlane(
   rawGeom: THREE.BufferGeometry,
@@ -96,118 +169,171 @@ export function clipGeometryByPlane(
       return makeEmptyGeometry();
     }
 
+    const shellAttr = nonIdx.getAttribute('shellId') as THREE.BufferAttribute | undefined;
+    const hasShellAttr = Boolean(shellAttr);
     const arr = pos.array as ArrayLike<number>;
     const triCount = Math.floor(pos.count / 3);
-    const outPositions: number[] = [];
-    const cutSegments: CutSegment[] = [];
 
-    const pushTri = (a: Vec3, b: Vec3, c: Vec3) => {
-      outPositions.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+    // Group triangle indices by shellId (single group 0 when shellId attribute is absent)
+    const shellTris = new Map<number, number[]>();
+    for (let t = 0; t < triCount; t++) {
+      const sid = shellAttr ? Math.round(shellAttr.getX(t * 3)) : 0;
+      let list = shellTris.get(sid);
+      if (!list) {
+        list = [];
+        shellTris.set(sid, list);
+      }
+      list.push(t);
+    }
+
+    // Orthonormal basis (t1, t2) on cut plane with t1 x t2 = +un
+    const refX = Math.abs(unz) < 0.9 ? 0 : 1;
+    const refY = 0;
+    const refZ = Math.abs(unz) < 0.9 ? 1 : 0;
+    const rawT1x = refY * unz - refZ * uny;
+    const rawT1y = refZ * unx - refX * unz;
+    const rawT1z = refX * uny - refY * unx;
+    const t1Len = Math.hypot(rawT1x, rawT1y, rawT1z);
+    const t1x = t1Len > 1e-9 ? rawT1x / t1Len : 1;
+    const t1y = t1Len > 1e-9 ? rawT1y / t1Len : 0;
+    const t1z = t1Len > 1e-9 ? rawT1z / t1Len : 0;
+    const t2x = uny * t1z - unz * t1y;
+    const t2y = unz * t1x - unx * t1z;
+    const t2z = unx * t1y - uny * t1x;
+    const ox = unx * ud;
+    const oy = uny * ud;
+    const oz = unz * ud;
+
+    const project = (p: Vec3): THREE.Vector2 => {
+      const dx = p.x - ox;
+      const dy = p.y - oy;
+      const dz = p.z - oz;
+      return new THREE.Vector2(
+        dx * t1x + dy * t1y + dz * t1z,
+        dx * t2x + dy * t2y + dz * t2z
+      );
     };
 
+    const unproject = (u: number, v: number): Vec3 => ({
+      x: ox + t1x * u + t2x * v,
+      y: oy + t1y * u + t2y * v,
+      z: oz + t1z * u + t2z * v,
+    });
+
+    const outPositions: number[] = [];
+    const outShellIds: number[] = [];
     const signedDist = (p: Vec3): number => unx * p.x + uny * p.y + unz * p.z - ud;
 
-    for (let t = 0; t < triCount; t++) {
-      const i = t * 9;
-      const v: [Vec3, Vec3, Vec3] = [
-        { x: arr[i], y: arr[i + 1], z: arr[i + 2] },
-        { x: arr[i + 3], y: arr[i + 4], z: arr[i + 5] },
-        { x: arr[i + 6], y: arr[i + 7], z: arr[i + 8] },
-      ];
-      const s: [number, number, number] = [signedDist(v[0]), signedDist(v[1]), signedDist(v[2])];
-      const inside: [boolean, boolean, boolean] = [s[0] <= 0, s[1] <= 0, s[2] <= 0];
-      const inCount = (inside[0] ? 1 : 0) + (inside[1] ? 1 : 0) + (inside[2] ? 1 : 0);
+    const pushTri = (a: Vec3, b: Vec3, c: Vec3, sid: number) => {
+      const abx = b.x - a.x;
+      const aby = b.y - a.y;
+      const abz = b.z - a.z;
+      const acx = c.x - a.x;
+      const acy = c.y - a.y;
+      const acz = c.z - a.z;
+      const bcx = c.x - b.x;
+      const bcy = c.y - b.y;
+      const bcz = c.z - b.z;
+      const abLenSq = abx * abx + aby * aby + abz * abz;
+      const acLenSq = acx * acx + acy * acy + acz * acz;
+      const bcLenSq = bcx * bcx + bcy * bcy + bcz * bcz;
+      if (abLenSq < 1e-12 || acLenSq < 1e-12 || bcLenSq < 1e-12) return;
+      outPositions.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+      if (hasShellAttr) {
+        outShellIds.push(sid, sid, sid);
+      }
+    };
 
-      if (inCount === 0) continue;
-      if (inCount === 3) {
-        pushTri(v[0], v[1], v[2]);
+    for (const [sid, triIndices] of shellTris) {
+      let anyIn = false;
+      let anyOut = false;
+
+      // Fast classify entire shell
+      for (let idx = 0; idx < triIndices.length; idx++) {
+        const i = triIndices[idx] * 9;
+        for (let vOff = 0; vOff < 9; vOff += 3) {
+          const s = unx * arr[i + vOff] + uny * arr[i + vOff + 1] + unz * arr[i + vOff + 2] - ud;
+          if (s <= 0) anyIn = true;
+          else anyOut = true;
+        }
+        if (anyIn && anyOut) break;
+      }
+
+      if (!anyIn) continue;
+      if (!anyOut) {
+        for (let idx = 0; idx < triIndices.length; idx++) {
+          const i = triIndices[idx] * 9;
+          pushTri(
+            { x: arr[i], y: arr[i + 1], z: arr[i + 2] },
+            { x: arr[i + 3], y: arr[i + 4], z: arr[i + 5] },
+            { x: arr[i + 6], y: arr[i + 7], z: arr[i + 8] },
+            sid
+          );
+        }
         continue;
       }
 
-      const poly: Vec3[] = [];
-      let entryPt: Vec3 | null = null;
-      let exitPt: Vec3 | null = null;
+      const cutSegments: CutSegment[] = [];
+      let shellStartLen = outPositions.length;
 
-      for (let e = 0; e < 3; e++) {
-        const next = (e + 1) % 3;
-        const a = v[e];
-        const b = v[next];
-        const sa = s[e];
-        const sb = s[next];
-        const inA = inside[e];
-        const inB = inside[next];
+      for (let idx = 0; idx < triIndices.length; idx++) {
+        const i = triIndices[idx] * 9;
+        const v: [Vec3, Vec3, Vec3] = [
+          { x: arr[i], y: arr[i + 1], z: arr[i + 2] },
+          { x: arr[i + 3], y: arr[i + 4], z: arr[i + 5] },
+          { x: arr[i + 6], y: arr[i + 7], z: arr[i + 8] },
+        ];
+        const s: [number, number, number] = [signedDist(v[0]), signedDist(v[1]), signedDist(v[2])];
+        const inside: [boolean, boolean, boolean] = [s[0] <= 0, s[1] <= 0, s[2] <= 0];
+        const inCount = (inside[0] ? 1 : 0) + (inside[1] ? 1 : 0) + (inside[2] ? 1 : 0);
 
-        if (inA) {
-          poly.push(a);
+        if (inCount === 0) continue;
+        if (inCount === 3) {
+          pushTri(v[0], v[1], v[2], sid);
+          continue;
         }
-        if (inA !== inB) {
-          const hit = intersectEdgePlane(a, b, sa, sb);
-          poly.push(hit);
-          if (inA) {
-            exitPt = hit;
-          } else {
-            entryPt = hit;
+
+        const poly: Vec3[] = [];
+        let entryPt: Vec3 | null = null;
+        let exitPt: Vec3 | null = null;
+
+        for (let e = 0; e < 3; e++) {
+          const next = (e + 1) % 3;
+          const a = v[e];
+          const b = v[next];
+          const sa = s[e];
+          const sb = s[next];
+          const inA = inside[e];
+          const inB = inside[next];
+
+          if (inA) poly.push(a);
+          if (inA !== inB) {
+            const hit = intersectEdgePlane(a, b, sa, sb);
+            poly.push(hit);
+            if (inA) exitPt = hit;
+            else entryPt = hit;
+          }
+        }
+
+        if (poly.length >= 3) {
+          for (let k = 1; k < poly.length - 1; k++) {
+            pushTri(poly[0], poly[k], poly[k + 1], sid);
+          }
+        }
+
+        if (entryPt && exitPt) {
+          const segLen = Math.hypot(
+            exitPt.x - entryPt.x,
+            exitPt.y - entryPt.y,
+            exitPt.z - entryPt.z
+          );
+          if (segLen > 1e-5) {
+            cutSegments.push({ start: entryPt, end: exitPt });
           }
         }
       }
 
-      if (poly.length >= 3) {
-        for (let k = 1; k < poly.length - 1; k++) {
-          pushTri(poly[0], poly[k], poly[k + 1]);
-        }
-      }
-
-      if (entryPt && exitPt) {
-        const segLen = Math.hypot(
-          exitPt.x - entryPt.x,
-          exitPt.y - entryPt.y,
-          exitPt.z - entryPt.z
-        );
-        if (segLen > 1e-5) {
-          cutSegments.push({ start: entryPt, end: exitPt });
-        }
-      }
-    }
-
-    // Build orthonormal basis (t1, t2) on the cut plane with t1 x t2 = +un
-    if (cutSegments.length >= 3 && outPositions.length > 0) {
-      const refX = Math.abs(unz) < 0.9 ? 0 : 1;
-      const refY = 0;
-      const refZ = Math.abs(unz) < 0.9 ? 1 : 0;
-      const rawT1x = refY * unz - refZ * uny;
-      const rawT1y = refZ * unx - refX * unz;
-      const rawT1z = refX * uny - refY * unx;
-      const t1Len = Math.hypot(rawT1x, rawT1y, rawT1z);
-
-      if (t1Len > 1e-9) {
-        const t1x = rawT1x / t1Len;
-        const t1y = rawT1y / t1Len;
-        const t1z = rawT1z / t1Len;
-        // t2 = un x t1
-        const t2x = uny * t1z - unz * t1y;
-        const t2y = unz * t1x - unx * t1z;
-        const t2z = unx * t1y - uny * t1x;
-
-        const ox = unx * ud;
-        const oy = uny * ud;
-        const oz = unz * ud;
-
-        const project = (p: Vec3): THREE.Vector2 => {
-          const dx = p.x - ox;
-          const dy = p.y - oy;
-          const dz = p.z - oz;
-          return new THREE.Vector2(
-            dx * t1x + dy * t1y + dz * t1z,
-            dx * t2x + dy * t2y + dz * t2z
-          );
-        };
-
-        const unproject = (u: number, v: number): Vec3 => ({
-          x: ox + t1x * u + t2x * v,
-          y: oy + t1y * u + t2y * v,
-          z: oz + t1z * u + t2z * v,
-        });
-
+      if (cutSegments.length >= 3 && outPositions.length > shellStartLen && t1Len > 1e-9) {
         interface Edge2D {
           a: THREE.Vector2;
           b: THREE.Vector2;
@@ -235,11 +361,15 @@ export function clipGeometryByPlane(
           list.push(edge);
         }
 
-        const closedLoops: Array<{ pts: THREE.Vector2[]; area: number }> = [];
+        const closedLoops: Array<{
+          pts: THREE.Vector2[];
+          area: number;
+          edgeChains: Map<string, THREE.Vector2[]>;
+        }> = [];
         for (const seed of edges) {
           if (seed.used) continue;
           seed.used = true;
-          const loop: THREE.Vector2[] = [seed.a];
+          const rawLoop: THREE.Vector2[] = [seed.a];
           let curKey = seed.endKey;
           let curPt = seed.b;
           let closed = false;
@@ -262,33 +392,43 @@ export function clipGeometryByPlane(
             }
             if (!nextEdge) break;
             nextEdge.used = true;
-            loop.push(curPt);
+            rawLoop.push(curPt);
             curKey = nextEdge.endKey;
             curPt = nextEdge.b;
           }
 
-          if (closed && loop.length >= 3) {
-            const area = signedArea2D(loop);
-            if (Math.abs(area) > 1e-4) {
-              closedLoops.push({ pts: loop, area });
+          if (closed && rawLoop.length >= 3) {
+            const { pts: simplified, edgeChains } = simplifyLoopWithEdgeChains(rawLoop);
+            if (simplified.length >= 3) {
+              const area = signedArea2D(simplified);
+              if (Math.abs(area) > 1e-9) {
+                closedLoops.push({ pts: simplified, area, edgeChains });
+              }
             }
           }
         }
 
         if (closedLoops.length > 0) {
-          const outers: Array<{ pts: THREE.Vector2[]; area: number; holes: THREE.Vector2[][] }> =
-            [];
-          const holes: Array<{ pts: THREE.Vector2[]; area: number }> = [];
+          const outers: Array<{
+            pts: THREE.Vector2[];
+            area: number;
+            edgeChains: Map<string, THREE.Vector2[]>;
+            holes: Array<{ pts: THREE.Vector2[]; edgeChains: Map<string, THREE.Vector2[]> }>;
+          }> = [];
+          const holes: Array<{
+            pts: THREE.Vector2[];
+            area: number;
+            edgeChains: Map<string, THREE.Vector2[]>;
+          }> = [];
 
           for (const l of closedLoops) {
             if (l.area > 0) {
-              outers.push({ pts: l.pts, area: l.area, holes: [] });
+              outers.push({ pts: l.pts, area: l.area, edgeChains: l.edgeChains, holes: [] });
             } else {
               holes.push(l);
             }
           }
 
-          // Assign each hole to the smallest-area outer loop containing it
           for (const hole of holes) {
             const probe = hole.pts[0];
             let bestOuter: (typeof outers)[number] | null = null;
@@ -301,40 +441,91 @@ export function clipGeometryByPlane(
               }
             }
             if (bestOuter) {
-              bestOuter.holes.push(hole.pts);
+              bestOuter.holes.push({ pts: hole.pts, edgeChains: hole.edgeChains });
             }
           }
 
           for (const outer of outers) {
             try {
-              const faces = THREE.ShapeUtils.triangulateShape(outer.pts, outer.holes);
-              const allPts: THREE.Vector2[] = [...outer.pts];
+              const mergedChains = new Map<string, THREE.Vector2[]>(outer.edgeChains);
+              const holePtsList: THREE.Vector2[][] = [];
               for (const h of outer.holes) {
-                allPts.push(...h);
+                holePtsList.push(h.pts);
+                for (const [k, v] of h.edgeChains) mergedChains.set(k, v);
               }
-              for (const [i0, i1, i2] of faces) {
-                const p0 = unproject(allPts[i0].x, allPts[i0].y);
-                let p1 = unproject(allPts[i1].x, allPts[i1].y);
-                let p2 = unproject(allPts[i2].x, allPts[i2].y);
 
-                const abx = p1.x - p0.x;
-                const aby = p1.y - p0.y;
-                const abz = p1.z - p0.z;
-                const acx = p2.x - p0.x;
-                const acy = p2.y - p0.y;
-                const acz = p2.z - p0.z;
-                const cx = aby * acz - abz * acy;
-                const cy = abz * acx - abx * acz;
-                const cz = abx * acy - aby * acx;
-                if (cx * unx + cy * uny + cz * unz < 0) {
-                  const tmp = p1;
-                  p1 = p2;
-                  p2 = tmp;
+              const getMidPoints = (a: THREE.Vector2, b: THREE.Vector2): THREE.Vector2[] | null => {
+                const ka = quantKey2D(a.x, a.y);
+                const kb = quantKey2D(b.x, b.y);
+                const fwd = mergedChains.get(`${ka}->${kb}`);
+                if (fwd && fwd.length > 0) return fwd;
+                const rev = mergedChains.get(`${kb}->${ka}`);
+                if (rev && rev.length > 0) return rev.slice().reverse();
+                return null;
+              };
+
+              const emitSubdividedCapTri = (
+                a: THREE.Vector2,
+                b: THREE.Vector2,
+                c: THREE.Vector2,
+                depth = 0
+              ) => {
+                if (depth < 3) {
+                  const midAB = getMidPoints(a, b);
+                  if (midAB) {
+                    let prev = a;
+                    for (const mp of midAB) {
+                      emitSubdividedCapTri(prev, mp, c, depth + 1);
+                      prev = mp;
+                    }
+                    emitSubdividedCapTri(prev, b, c, depth + 1);
+                    return;
+                  }
+                  const midBC = getMidPoints(b, c);
+                  if (midBC) {
+                    let prev = b;
+                    for (const mp of midBC) {
+                      emitSubdividedCapTri(a, prev, mp, depth + 1);
+                      prev = mp;
+                    }
+                    emitSubdividedCapTri(a, prev, c, depth + 1);
+                    return;
+                  }
+                  const midCA = getMidPoints(c, a);
+                  if (midCA) {
+                    let prev = c;
+                    for (const mp of midCA) {
+                      emitSubdividedCapTri(prev, mp, b, depth + 1);
+                      prev = mp;
+                    }
+                    emitSubdividedCapTri(prev, a, b, depth + 1);
+                    return;
+                  }
                 }
-                pushTri(p0, p1, p2);
+                const p0 = unproject(a.x, a.y);
+                const p1 = unproject(b.x, b.y);
+                const p2 = unproject(c.x, c.y);
+                pushTri(p0, p1, p2, sid);
+              };
+
+              const faces = THREE.ShapeUtils.triangulateShape(outer.pts, holePtsList);
+              const allPts: THREE.Vector2[] = [...outer.pts];
+              for (const hPts of holePtsList) allPts.push(...hPts);
+              for (const [i0, i1, i2] of faces) {
+                const a = allPts[i0];
+                let b = allPts[i1];
+                let c = allPts[i2];
+                // t1 x t2 = +un, so CCW in (t1, t2) faces +un directly
+                const cross2d = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+                if (cross2d < 0) {
+                  const tmp = b;
+                  b = c;
+                  c = tmp;
+                }
+                emitSubdividedCapTri(a, b, c, 0);
               }
             } catch {
-              // Gracefully skip degenerate self-intersecting loops from noisy OSM/Overture polygons
+              // Skip degenerate self-intersecting loops from noisy OSM/Overture polygons
             }
           }
         }
@@ -347,6 +538,9 @@ export function clipGeometryByPlane(
 
     const out = new THREE.BufferGeometry();
     out.setAttribute('position', new THREE.BufferAttribute(new Float32Array(outPositions), 3));
+    if (hasShellAttr) {
+      out.setAttribute('shellId', new THREE.BufferAttribute(new Uint32Array(outShellIds), 1));
+    }
     out.computeVertexNormals();
     return out;
   } finally {
@@ -399,13 +593,9 @@ export function splitNamedPartsIntoTiles(
           ownsCurrent = true;
         };
 
-        // Left interior seam: keep x - z >= xLeft  =>  -x + z <= -xLeft
         if (col > 0) applyClip(-1, 0, 1, -xLeft);
-        // Right interior seam: keep x - z <= xRight =>  x - z <= xRight
         if (col < cols - 1) applyClip(1, 0, -1, xRight);
-        // Top interior seam: keep y - z <= yTop     =>  y - z <= yTop
         if (row > 0) applyClip(0, 1, -1, yTop);
-        // Bottom interior seam: keep y - z >= yBottom => -y + z <= -yBottom
         if (row < rows - 1) applyClip(0, -1, 1, -yBottom);
 
         const outPos = current.getAttribute('position');

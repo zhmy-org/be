@@ -132,11 +132,168 @@ function polygonAbsArea(pts: NormalizedPoint[]): number {
   return Math.abs(area2) * 0.5;
 }
 
-function clampPoints(pts: NormalizedPoint[]): NormalizedPoint[] {
-  return pts.map((p) => ({
-    x: Math.max(0, Math.min(1, p.x)),
-    y: Math.max(0, Math.min(1, p.y)),
-  }));
+export function clipPolygonToUnitBox(pts: NormalizedPoint[]): NormalizedPoint[] {
+  const clipEdge = (
+    poly: NormalizedPoint[],
+    inside: (p: NormalizedPoint) => boolean,
+    intersect: (a: NormalizedPoint, b: NormalizedPoint) => NormalizedPoint
+  ): NormalizedPoint[] => {
+    if (poly.length === 0) return [];
+    const out: NormalizedPoint[] = [];
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i];
+      const b = poly[(i + 1) % poly.length];
+      const inA = inside(a);
+      const inB = inside(b);
+      if (inA && inB) {
+        out.push(b);
+      } else if (inA && !inB) {
+        out.push(intersect(a, b));
+      } else if (!inA && inB) {
+        out.push(intersect(a, b));
+        out.push(b);
+      }
+    }
+    return out;
+  };
+
+  let cur = pts;
+  cur = clipEdge(
+    cur,
+    (p) => p.x >= 0,
+    (a, b) => {
+      const t = (0 - a.x) / (b.x - a.x || 1e-12);
+      return { x: 0, y: a.y + (b.y - a.y) * t };
+    }
+  );
+  cur = clipEdge(
+    cur,
+    (p) => p.x <= 1,
+    (a, b) => {
+      const t = (1 - a.x) / (b.x - a.x || 1e-12);
+      return { x: 1, y: a.y + (b.y - a.y) * t };
+    }
+  );
+  cur = clipEdge(
+    cur,
+    (p) => p.y >= 0,
+    (a, b) => {
+      const t = (0 - a.y) / (b.y - a.y || 1e-12);
+      return { x: a.x + (b.x - a.x) * t, y: 0 };
+    }
+  );
+  cur = clipEdge(
+    cur,
+    (p) => p.y <= 1,
+    (a, b) => {
+      const t = (1 - a.y) / (b.y - a.y || 1e-12);
+      return { x: a.x + (b.x - a.x) * t, y: 1 };
+    }
+  );
+
+  // Strip consecutive duplicate vertices (< 1e-7)
+  const clean: NormalizedPoint[] = [];
+  for (const p of cur) {
+    const prev = clean[clean.length - 1];
+    if (!prev || Math.hypot(p.x - prev.x, p.y - prev.y) > 1e-7) {
+      clean.push(p);
+    }
+  }
+  if (
+    clean.length >= 2 &&
+    Math.hypot(clean[0].x - clean[clean.length - 1].x, clean[0].y - clean[clean.length - 1].y) <= 1e-7
+  ) {
+    clean.pop();
+  }
+  return clean.length >= 3 ? clean : [];
+}
+
+export function clipPolylineToBox(
+  pts: Array<{ x: number; y: number }>,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number
+): Array<Array<{ x: number; y: number }>> {
+  if (pts.length < 2) return [];
+  const results: Array<Array<{ x: number; y: number }>> = [];
+  let current: Array<{ x: number; y: number }> = [];
+
+  const flush = () => {
+    if (current.length >= 2) {
+      results.push(current);
+    }
+    current = [];
+  };
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+
+    let t0 = 0;
+    let t1 = 1;
+    let rejected = false;
+
+    const checks: Array<[number, number]> = [
+      [-dx, a.x - minX],
+      [dx, maxX - a.x],
+      [-dy, a.y - minY],
+      [dy, maxY - a.y],
+    ];
+    for (const [p, q] of checks) {
+      if (Math.abs(p) < 1e-12) {
+        if (q < 0) {
+          rejected = true;
+          break;
+        }
+      } else {
+        const r = q / p;
+        if (p < 0) {
+          if (r > t1) {
+            rejected = true;
+            break;
+          }
+          if (r > t0) t0 = r;
+        } else {
+          if (r < t0) {
+            rejected = true;
+            break;
+          }
+          if (r < t1) t1 = r;
+        }
+      }
+    }
+
+    if (rejected || t1 <= t0 + 1e-9) {
+      flush();
+      continue;
+    }
+
+    const pStart = { x: a.x + dx * t0, y: a.y + dy * t0 };
+    const pEnd = { x: a.x + dx * t1, y: a.y + dy * t1 };
+
+    if (current.length === 0) {
+      current.push(pStart);
+    } else {
+      const prev = current[current.length - 1];
+      if (Math.hypot(pStart.x - prev.x, pStart.y - prev.y) > 1e-6) {
+        flush();
+        current.push(pStart);
+      }
+    }
+    const last = current[current.length - 1];
+    if (Math.hypot(pEnd.x - last.x, pEnd.y - last.y) > 1e-6) {
+      current.push(pEnd);
+    }
+    if (t1 < 1 - 1e-9) {
+      flush();
+    }
+  }
+
+  flush();
+  return results;
 }
 
 function stripClosingPoint(pts: NormalizedPoint[]): NormalizedPoint[] {
@@ -282,6 +439,7 @@ export async function fetchOvertureMapFeatures(
 
     const rawBuildings: Array<{ building: CityBuilding; area: number }> = [];
     const seenBuildingIds = new Set<string>();
+    const seenBuildingGeom = new Set<string>();
     const rawRoads: CityRoad[] = [];
     const seenRoadIds = new Set<string>();
     const bridges: CityPolygon[] = [];
@@ -330,28 +488,44 @@ export async function fetchOvertureMapFeatures(
               })
             );
             if (outer.length < 3 || !ringInBounds(outer)) continue;
-            seenBuildingIds.add(dedupeKey);
+            const clippedOuter = clipPolygonToUnitBox(outer);
+            if (clippedOuter.length < 3 || polygonAbsArea(clippedOuter) < 1e-10) continue;
 
-            const clampedOuter = clampPoints(outer);
+            let cx = 0;
+            let cy = 0;
+            for (const pt of clippedOuter) {
+              cx += pt.x;
+              cy += pt.y;
+            }
+            cx /= clippedOuter.length;
+            cy /= clippedOuter.length;
+            const geomKey = `${Math.round(cx * 10000)},${Math.round(cy * 10000)},${clippedOuter.length}`;
+            if (seenBuildingGeom.has(geomKey)) continue;
+
+            seenBuildingIds.add(dedupeKey);
+            seenBuildingGeom.add(geomKey);
+
             const holes = rings
               .slice(1)
               .map((hr) =>
-                stripClosingPoint(
-                  hr.map((pt) => {
-                    const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
-                    return toNormalized(lon, lat, bounds);
-                  })
+                clipPolygonToUnitBox(
+                  stripClosingPoint(
+                    hr.map((pt) => {
+                      const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                      return toNormalized(lon, lat, bounds);
+                    })
+                  )
                 )
               )
               .filter((hr) => hr.length >= 3);
             rawBuildings.push({
               building: {
                 id: `ov-${fid}-${pi}`,
-                polygon: clampedOuter,
-                holes: holes.length > 0 ? holes.map(clampPoints) : undefined,
+                polygon: clippedOuter,
+                holes: holes.length > 0 ? holes : undefined,
                 heightMeters,
               },
-              area: polygonAbsArea(clampedOuter),
+              area: polygonAbsArea(clippedOuter),
             });
           }
         }
@@ -400,19 +574,25 @@ export async function fetchOvertureMapFeatures(
           const dedupeKey = makeOvertureFeatureDedupeKey(rawId, t.x, t.y, li, fid);
           if (seenRoadIds.has(dedupeKey)) continue;
 
-          const pts = lines[li].map((pt) => {
-            const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
-            return toNormalized(lon, lat, bounds);
-          });
-          if (pts.length < 2 || !ringInBounds(pts)) continue;
-          seenRoadIds.add(dedupeKey);
-
-          rawRoads.push({
-            id: `ov-r-${fid}-${li}`,
-            points: clampPoints(pts),
-            tier,
-            isBridge,
-          });
+          // Clip to unbuffered tile extent [0, extent] to prevent cross-tile buffer duplication
+          const tileSubLines = clipPolylineToBox(lines[li], 0, f.extent, 0, f.extent);
+          let partCounter = 0;
+          for (const subTile of tileSubLines) {
+            const normPts = subTile.map((pt) => {
+              const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+              return toNormalized(lon, lat, bounds);
+            });
+            const clippedLines = clipPolylineToBox(normPts, 0, 1, 0, 1);
+            for (const cPts of clippedLines) {
+              rawRoads.push({
+                id: `ov-r-${fid}-${li}-${partCounter++}`,
+                points: cPts,
+                tier,
+                isBridge,
+              });
+            }
+          }
+          if (partCounter > 0) seenRoadIds.add(dedupeKey);
         }
       }
     }
@@ -452,21 +632,25 @@ export async function fetchOvertureMapFeatures(
                 })
               );
               if (outer.length < 3 || !ringInBounds(outer)) continue;
+              const clippedOuter = clipPolygonToUnitBox(outer);
+              if (clippedOuter.length < 3) continue;
               const holes = rings
                 .slice(1)
                 .map((hr) =>
-                  stripClosingPoint(
-                    hr.map((pt) => {
-                      const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
-                      return toNormalized(lon, lat, bounds);
-                    })
+                  clipPolygonToUnitBox(
+                    stripClosingPoint(
+                      hr.map((pt) => {
+                        const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                        return toNormalized(lon, lat, bounds);
+                      })
+                    )
                   )
                 )
                 .filter((hr) => hr.length >= 3);
               water.push({
                 id: `ov-w-${t.x}-${t.y}-${i}-${pi}`,
-                polygon: clampPoints(outer),
-                holes: holes.length > 0 ? holes.map(clampPoints) : undefined,
+                polygon: clippedOuter,
+                holes: holes.length > 0 ? holes : undefined,
               });
             }
           } else if (f.type === 2) {
@@ -479,16 +663,22 @@ export async function fetchOvertureMapFeatures(
                   : 'stream';
             const lines = f.loadGeometry();
             for (let li = 0; li < lines.length; li++) {
-              const pts = lines[li].map((pt) => {
-                const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
-                return toNormalized(lon, lat, bounds);
-              });
-              if (pts.length < 2 || !ringInBounds(pts)) continue;
-              waterLines.push({
-                id: `ov-wl-${t.x}-${t.y}-${i}-${li}`,
-                points: clampPoints(pts),
-                tier: wlTier,
-              });
+              const tileSubLines = clipPolylineToBox(lines[li], 0, f.extent, 0, f.extent);
+              let partCounter = 0;
+              for (const subTile of tileSubLines) {
+                const normPts = subTile.map((pt) => {
+                  const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                  return toNormalized(lon, lat, bounds);
+                });
+                const clippedLines = clipPolylineToBox(normPts, 0, 1, 0, 1);
+                for (const cPts of clippedLines) {
+                  waterLines.push({
+                    id: `ov-wl-${t.x}-${t.y}-${i}-${li}-${partCounter++}`,
+                    points: cPts,
+                    tier: wlTier,
+                  });
+                }
+              }
             }
           }
         }
@@ -514,9 +704,11 @@ export async function fetchOvertureMapFeatures(
               })
             );
             if (outer.length < 3 || !ringInBounds(outer)) continue;
+            const clippedOuter = clipPolygonToUnitBox(outer);
+            if (clippedOuter.length < 3) continue;
             parks.push({
               id: `ov-p-${t.x}-${t.y}-${i}-${pi}`,
-              polygon: clampPoints(outer),
+              polygon: clippedOuter,
             });
           }
         }
@@ -540,9 +732,11 @@ export async function fetchOvertureMapFeatures(
               })
             );
             if (outer.length < 3 || !ringInBounds(outer)) continue;
+            const clippedOuter = clipPolygonToUnitBox(outer);
+            if (clippedOuter.length < 3) continue;
             parks.push({
               id: `ov-lc-${t.x}-${t.y}-${i}-${pi}`,
-              polygon: clampPoints(outer),
+              polygon: clippedOuter,
             });
           }
         }
@@ -566,9 +760,11 @@ export async function fetchOvertureMapFeatures(
               })
             );
             if (outer.length < 3 || !ringInBounds(outer)) continue;
+            const clippedOuter = clipPolygonToUnitBox(outer);
+            if (clippedOuter.length < 3) continue;
             bridges.push({
               id: `ov-br-${t.x}-${t.y}-${i}-${pi}`,
-              polygon: clampPoints(outer),
+              polygon: clippedOuter,
             });
           }
         }

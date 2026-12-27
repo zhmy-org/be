@@ -18,9 +18,122 @@ import {
 } from '../src/map-engine/meshBuilder.js';
 import { analyzePrintability } from '../src/map-engine/printabilityCheck.js';
 import { assembleMultipolygonRings, buildOverpassQuery } from '../src/map-engine/overpass.js';
-import { makeOvertureFeatureDedupeKey } from '../src/map-engine/overtureProvider.js';
+import {
+  clipPolygonToUnitBox,
+  clipPolylineToBox,
+  makeOvertureFeatureDedupeKey,
+} from '../src/map-engine/overtureProvider.js';
 import { splitNamedPartsIntoTiles } from '../src/map-engine/tileSplitter.js';
 import type { CityData, TerrainGrid, Tier1PreviewResponse } from '../src/map-engine/types.js';
+
+function countGeometryManifoldDefects(geom: THREE.BufferGeometry): {
+  open: number;
+  nonManifold: number;
+  reversedPairs: number;
+} {
+  const nonIdx = geom.index ? geom.toNonIndexed() : geom;
+  try {
+    const pos = nonIdx.getAttribute('position');
+    if (!pos || pos.count < 3) return { open: 0, nonManifold: 0, reversedPairs: 0 };
+    const shellAttr = nonIdx.getAttribute('shellId');
+    const arr = pos.array as ArrayLike<number>;
+    const q = (v: number) => Math.round(v * 1000);
+    const vk = (sid: number, x: number, y: number, z: number) => `${sid}:${q(x)},${q(y)},${q(z)}`;
+    const dir = new Map<string, number>();
+    const undir = new Map<string, number>();
+    const seenTris = new Set<string>();
+    for (let t = 0; t < Math.floor(pos.count / 3); t++) {
+      const i = t * 9;
+      const sid = shellAttr ? Math.round(shellAttr.getX(t * 3)) : 0;
+      const a = vk(sid, arr[i], arr[i + 1], arr[i + 2]);
+      const b = vk(sid, arr[i + 3], arr[i + 4], arr[i + 5]);
+      const c = vk(sid, arr[i + 6], arr[i + 7], arr[i + 8]);
+      if (a === b || b === c || a === c) continue;
+      const triKey =
+        a < b && a < c ? `${a}|${b}|${c}` : b < a && b < c ? `${b}|${c}|${a}` : `${c}|${a}|${b}`;
+      if (seenTris.has(triKey)) continue;
+      seenTris.add(triKey);
+      for (const [u, v] of [
+        [a, b],
+        [b, c],
+        [c, a],
+      ]) {
+        dir.set(`${u}->${v}`, (dir.get(`${u}->${v}`) ?? 0) + 1);
+        const uk = u < v ? `${u}|${v}` : `${v}|${u}`;
+        undir.set(uk, (undir.get(uk) ?? 0) + 1);
+      }
+    }
+    let open = 0;
+    let nonManifold = 0;
+    let reversedPairs = 0;
+    for (const [uk, cnt] of undir) {
+      if (cnt === 1) open++;
+      else if (cnt > 2) nonManifold++;
+      else {
+        const [u, v] = uk.split('|');
+        if ((dir.get(`${u}->${v}`) ?? 0) !== 1 || (dir.get(`${v}->${u}`) ?? 0) !== 1) {
+          reversedPairs++;
+        }
+      }
+    }
+    return { open, nonManifold, reversedPairs };
+  } finally {
+    if (nonIdx !== geom) nonIdx.dispose();
+  }
+}
+
+function count3mfXmlManifoldDefects(modelXml: string): Array<{
+  name: string;
+  open: number;
+  nonManifold: number;
+  reversedPairs: number;
+}> {
+  const results: Array<{
+    name: string;
+    open: number;
+    nonManifold: number;
+    reversedPairs: number;
+  }> = [];
+  const objRe = /<object id="\d+" type="model" name="([^"]+)"[^>]*>\s*<mesh>([\s\S]*?)<\/mesh>\s*<\/object>/g;
+  let m: RegExpExecArray | null;
+  while ((m = objRe.exec(modelXml)) !== null) {
+    const name = m[1];
+    const body = m[2];
+    const dir = new Map<string, number>();
+    const undir = new Map<string, number>();
+    const triRe = /<triangle v1="(\d+)" v2="(\d+)" v3="(\d+)"\s*\/>/g;
+    let tm: RegExpExecArray | null;
+    while ((tm = triRe.exec(body)) !== null) {
+      const v1 = tm[1];
+      const v2 = tm[2];
+      const v3 = tm[3];
+      for (const [u, v] of [
+        [v1, v2],
+        [v2, v3],
+        [v3, v1],
+      ]) {
+        dir.set(`${u}->${v}`, (dir.get(`${u}->${v}`) ?? 0) + 1);
+        const uk = Number(u) < Number(v) ? `${u}|${v}` : `${v}|${u}`;
+        undir.set(uk, (undir.get(uk) ?? 0) + 1);
+      }
+    }
+    let open = 0;
+    let nonManifold = 0;
+    let reversedPairs = 0;
+    for (const [uk, cnt] of undir) {
+      if (cnt === 1) open++;
+      else if (cnt > 2) nonManifold++;
+      else {
+        const [u, v] = uk.split('|');
+        if ((dir.get(`${u}->${v}`) ?? 0) !== 1 || (dir.get(`${v}->${u}`) ?? 0) !== 1) {
+          reversedPairs++;
+        }
+      }
+    }
+    results.push({ name, open, nonManifold, reversedPairs });
+  }
+  return results;
+}
 
 function unzipEntries(zip: Buffer): Map<string, Buffer> {
   const entries = new Map<string, Buffer>();
@@ -1543,5 +1656,202 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     expect(kTileA).not.toBe(kTileB);
     expect(kTileA).toBe(kTileADup);
     expect(kNoId).toBe('14-9123-5912-seg-7-1');
+  });
+
+  it('produces 0 open, 0 non-manifold, and 0 reversed edges across clipped border polygons, touching buildings, and 2x2 split 3MF XML', async () => {
+    // 1. Exact polygon & polyline clipping
+    const borderPoly = clipPolygonToUnitBox([
+      { x: -0.2, y: 0.2 },
+      { x: 0.3, y: 0.2 },
+      { x: 0.3, y: 0.8 },
+      { x: -0.2, y: 0.8 },
+    ]);
+    expect(borderPoly.length).toBeGreaterThanOrEqual(4);
+    expect(borderPoly.every((p) => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1)).toBe(true);
+
+    const clippedLine = clipPolylineToBox(
+      [
+        { x: -0.5, y: 0.5 },
+        { x: 0.5, y: 0.5 },
+        { x: 1.5, y: 0.5 },
+      ],
+      0,
+      1,
+      0,
+      1
+    );
+    expect(clippedLine).toHaveLength(1);
+    expect(clippedLine[0][0].x).toBeCloseTo(0, 6);
+    expect(clippedLine[0][clippedLine[0].length - 1].x).toBeCloseTo(1, 6);
+
+    // 2. 2x2 split city with water cutout, touching row-houses crossing interior seams, and roads
+    const frame2x2 = resolveFrameSize('54x54')!;
+    const cityData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      water: [
+        {
+          id: 'seam-river',
+          polygon: [
+            { x: 0.44, y: 0 },
+            { x: 0.56, y: 0 },
+            { x: 0.56, y: 1 },
+            { x: 0.44, y: 1 },
+          ],
+        },
+      ],
+      parks: [
+        {
+          id: 'corner-park',
+          polygon: borderPoly,
+        },
+      ],
+      buildings: [
+        // Two touching row-houses sharing a party wall at x=0.25 AND straddling horizontal seam y=0.5
+        {
+          id: 'row-a',
+          heightMeters: 16,
+          polygon: [
+            { x: 0.2, y: 0.46 },
+            { x: 0.25, y: 0.46 },
+            { x: 0.25, y: 0.54 },
+            { x: 0.2, y: 0.54 },
+          ],
+        },
+        {
+          id: 'row-b',
+          heightMeters: 22,
+          polygon: [
+            { x: 0.25, y: 0.46 },
+            { x: 0.3, y: 0.46 },
+            { x: 0.3, y: 0.54 },
+            { x: 0.25, y: 0.54 },
+          ],
+        },
+        // Building straddling the exact 4-plate corner (0.5, 0.5) on dry land side
+        {
+          id: 'east-block',
+          heightMeters: 14,
+          polygon: [
+            { x: 0.65, y: 0.46 },
+            { x: 0.72, y: 0.46 },
+            { x: 0.72, y: 0.54 },
+            { x: 0.65, y: 0.54 },
+          ],
+        },
+      ],
+      roads: [
+        {
+          id: 'west-ave',
+          tier: 'primary',
+          isBridge: false,
+          points: [
+            { x: 0.12, y: 0.1 },
+            { x: 0.12, y: 0.9 },
+          ],
+        },
+        {
+          id: 'west-ave-dup',
+          tier: 'primary',
+          isBridge: false,
+          points: [
+            { x: 0.12, y: 0.9 },
+            { x: 0.12, y: 0.1 },
+          ],
+        },
+      ],
+      source: 'overture-pmtiles',
+    };
+
+    const built = buildUnifiedMapMeshes(
+      null,
+      cityData,
+      frame2x2,
+      {
+        mode: 'city',
+        frameSizeId: '54x54',
+        woodFinishId: 'oak',
+        reliefMaterialId: 'pla-ivory',
+        baseThicknessMm: 1.8,
+        maxReliefHeightMm: 14,
+        exaggeration: 1.4,
+        smoothing: 1,
+        resolution: 64,
+        contourLayers: 8,
+        buildingScale: 1.0,
+        plaqueTitle: 'Manifold Test',
+        plaqueSubtitle: '',
+        layers: {
+          elevation: false,
+          water: true,
+          greenery: true,
+          roads: true,
+          buildings: true,
+        },
+        colorStyle: 'material',
+        waterCutout: true,
+        filamentColorCount: 2,
+      },
+      SAMPLE_MAP_PAYLOAD.bounds,
+      true
+    );
+    const parts = [
+      { name: 'Base', geometry: built.baseGeometry },
+      { name: 'Parks', geometry: built.parksGeometry },
+      { name: 'Roads', geometry: built.roadsGeometry },
+      { name: 'Buildings', geometry: built.buildingsGeometry },
+    ];
+    const tiles = splitNamedPartsIntoTiles(parts, frame2x2);
+    try {
+      expect(tiles).toHaveLength(4);
+      for (const tile of tiles) {
+        for (const tp of tile.parts) {
+          const defects = countGeometryManifoldDefects(tp.geometry);
+          expect(defects, `tile c${tile.col + 1}-r${tile.row + 1} ${tp.name}`).toEqual({
+            open: 0,
+            nonManifold: 0,
+            reversedPairs: 0,
+          });
+        }
+      }
+    } finally {
+      for (const t of tiles) {
+        for (const p of t.parts) p.geometry.dispose();
+      }
+      built.allExportGeometries.forEach((g) => g.dispose());
+    }
+
+    // 3. Serialized 3MF XML topology verification on POST /api/v1/admin/maps/export
+    const { app, login } = await setupAppWithUsers();
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        frameSizeId: '54x54',
+        resolution: 48,
+        mapProvider: 'overpass',
+        format: '3mf',
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    const outer = unzipEntries(res.rawPayload);
+    for (const [entryName, buf] of outer) {
+      if (!entryName.endsWith('.3mf')) continue;
+      const inner = unzipEntries(buf);
+      const xml = (inner.get('3D/3dmodel.model') ?? Buffer.alloc(0)).toString('utf8');
+      const objDefects = count3mfXmlManifoldDefects(xml);
+      expect(objDefects.length).toBeGreaterThan(0);
+      for (const d of objDefects) {
+        expect(d, `${entryName} -> ${d.name}`).toEqual({
+          name: d.name,
+          open: 0,
+          nonManifold: 0,
+          reversedPairs: 0,
+        });
+      }
+    }
+    await app.close();
   });
 });
