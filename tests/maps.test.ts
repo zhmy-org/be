@@ -2,13 +2,15 @@ import { describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { MemoryAuthRepository } from '../src/auth/memoryRepository.js';
 import { hashPassword } from '../src/auth/password.js';
+import { findFrameSize } from '../src/map-engine/catalog.js';
 import {
   MAX_ELEVATION_TILES,
   chooseOptimalZoom,
   computeTileSpan,
 } from '../src/map-engine/elevation.js';
-import { MAX_PREVIEW_GRID } from '../src/map-engine/meshBuilder.js';
-import type { Tier1PreviewResponse } from '../src/map-engine/types.js';
+import { MAX_PREVIEW_GRID, buildTier1Preview } from '../src/map-engine/meshBuilder.js';
+import { assembleMultipolygonRings, buildOverpassQuery } from '../src/map-engine/overpass.js';
+import type { CityData, Tier1PreviewResponse } from '../src/map-engine/types.js';
 
 function extractCookie(setCookieHeader: string | string[] | undefined): string {
   const raw = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
@@ -169,6 +171,261 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     expect(minZ).toBeGreaterThan(0);
 
     await app.close();
+  });
+
+  it('produces smooth sub-cell Marching Squares shoreline vertices for diagonal water cutouts', () => {
+    const frame = findFrameSize('30x30');
+    expect(frame).toBeDefined();
+
+    const cityData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      buildings: [],
+      roads: [],
+      parks: [],
+      water: [
+        {
+          id: 'diag-lake',
+          polygon: [
+            { x: 0.25, y: 0.5 },
+            { x: 0.5, y: 0.22 },
+            { x: 0.78, y: 0.48 },
+            { x: 0.52, y: 0.77 },
+          ],
+        },
+      ],
+      source: 'osm-overpass',
+    };
+
+    const preview = buildTier1Preview(null, cityData, frame!, {
+      mode: SAMPLE_MAP_PAYLOAD.mode,
+      frameSizeId: SAMPLE_MAP_PAYLOAD.frameSizeId,
+      woodFinishId: SAMPLE_MAP_PAYLOAD.woodFinishId,
+      reliefMaterialId: SAMPLE_MAP_PAYLOAD.reliefMaterialId,
+      baseThicknessMm: SAMPLE_MAP_PAYLOAD.baseThicknessMm,
+      maxReliefHeightMm: SAMPLE_MAP_PAYLOAD.maxReliefHeightMm,
+      exaggeration: SAMPLE_MAP_PAYLOAD.exaggeration,
+      smoothing: SAMPLE_MAP_PAYLOAD.smoothing,
+      resolution: SAMPLE_MAP_PAYLOAD.resolution,
+      contourLayers: SAMPLE_MAP_PAYLOAD.contourLayers,
+      buildingScale: SAMPLE_MAP_PAYLOAD.buildingScale,
+      plaqueTitle: SAMPLE_MAP_PAYLOAD.plaqueTitle,
+      plaqueSubtitle: SAMPLE_MAP_PAYLOAD.plaqueSubtitle,
+      layers: {
+        elevation: false,
+        water: true,
+        greenery: false,
+        roads: false,
+        buildings: false,
+      },
+      colorStyle: 'natural',
+      waterCutout: true,
+    });
+
+    expect(preview.hasWaterCutout).toBe(true);
+    expect(preview.waterCutoutCells).toBeGreaterThan(0);
+
+    const cellCols = preview.stats.gridWidth - 1;
+    const cellRows = preview.stats.gridHeight - 1;
+    const basePos = decodeFloat32Base64(preview.layers.base.positionsBase64);
+    expect(basePos.length).toBeGreaterThan(0);
+
+    let maxAbsXY = 0;
+    let minZ = Infinity;
+    let subCellVertices = 0;
+
+    for (let i = 0; i < basePos.length; i += 3) {
+      const x = basePos[i];
+      const y = basePos[i + 1];
+      const z = basePos[i + 2];
+      const absX = Math.abs(x);
+      const absY = Math.abs(y);
+      if (absX > maxAbsXY) maxAbsXY = absX;
+      if (absY > maxAbsXY) maxAbsXY = absY;
+      if (z < minZ) minZ = z;
+
+      // In normalized preview coordinates with square frame, X/Y span [-0.5, +0.5]
+      const gx = (x + 0.5) * cellCols;
+      const gy = (0.5 - y) * cellRows;
+      const distX = Math.abs(gx - Math.round(gx));
+      const distY = Math.abs(gy - Math.round(gy));
+      if (distX > 0.02 || distY > 0.02) {
+        subCellVertices++;
+      }
+    }
+
+    expect(maxAbsXY).toBeLessThanOrEqual(0.501);
+    expect(minZ).toBeGreaterThan(0);
+    expect(subCellVertices).toBeGreaterThan(20);
+  });
+
+  it('requests water multipolygon relation members with out geom; and stitches reversed segments', () => {
+    const bbox = '44.805000,20.425000,44.825000,20.455000';
+    for (const includeBuildings of [true, false]) {
+      const q = buildOverpassQuery(bbox, includeBuildings, includeBuildings);
+      const relBlockIdx = q.indexOf('relation["natural"="water"]');
+      expect(relBlockIdx).toBeGreaterThan(-1);
+      expect(q).toContain('relation["waterway"="riverbank"]');
+      expect(q).toContain('relation["landuse"~"^(reservoir|basin)$"]');
+      expect(q).toContain('man_made"="bridge"');
+      expect(q).toContain('motorway_link');
+      const afterRels = q.slice(relBlockIdx);
+      expect(afterRels).toContain('out geom;');
+      expect(afterRels).not.toContain('out tags geom;');
+      if (includeBuildings) {
+        expect(q).toContain('way["building:part"]');
+        expect(afterRels).toContain('relation["building"]');
+      } else {
+        expect(afterRels).not.toContain('relation["building"]');
+      }
+    }
+
+    const rings = assembleMultipolygonRings([
+      [
+        { x: 0.2, y: 0.2 },
+        { x: 0.8, y: 0.2 },
+      ],
+      [
+        { x: 0.8, y: 0.8 },
+        { x: 0.8, y: 0.2 },
+      ],
+      [
+        { x: 0.2, y: 0.8 },
+        { x: 0.8, y: 0.8 },
+      ],
+      [
+        { x: 0.2, y: 0.8 },
+        { x: 0.2, y: 0.2 },
+      ],
+    ]);
+    expect(rings).toHaveLength(1);
+    expect(rings[0].length).toBeGreaterThanOrEqual(4);
+    for (const pt of rings[0]) {
+      expect(pt.x).toBeGreaterThanOrEqual(0);
+      expect(pt.x).toBeLessThanOrEqual(1);
+      expect(pt.y).toBeGreaterThanOrEqual(0);
+      expect(pt.y).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it('snaps riverside non-bridge roads to the dry bank while keeping implicit and explicit bridges continuous', () => {
+    const frame = findFrameSize('30x30');
+    expect(frame).toBeDefined();
+
+    const cityData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      buildings: [],
+      parks: [],
+      water: [
+        {
+          id: 'test-river',
+          polygon: [
+            { x: 0.46, y: 0.0 },
+            { x: 0.54, y: 0.0 },
+            { x: 0.54, y: 1.0 },
+            { x: 0.46, y: 1.0 },
+          ],
+        },
+      ],
+      roads: [
+        {
+          // Riverside N-S road dipping slightly inside the West river bank (x=0.468 vs edge 0.46)
+          id: 'riverside-road',
+          tier: 'primary',
+          isBridge: false,
+          points: [
+            { x: 0.468, y: 0.15 },
+            { x: 0.468, y: 0.85 },
+          ],
+        },
+        {
+          // Untagged bank-to-bank crossing -> implicit bridge
+          id: 'implicit-bridge',
+          tier: 'primary',
+          isBridge: false,
+          points: [
+            { x: 0.2, y: 0.25 },
+            { x: 0.8, y: 0.25 },
+          ],
+        },
+        {
+          // Explicit OSM bridge=yes crossing
+          id: 'explicit-bridge',
+          tier: 'primary',
+          isBridge: true,
+          points: [
+            { x: 0.2, y: 0.75 },
+            { x: 0.8, y: 0.75 },
+          ],
+        },
+      ],
+      source: 'osm-overpass',
+    };
+
+    const preview = buildTier1Preview(null, cityData, frame!, {
+      mode: SAMPLE_MAP_PAYLOAD.mode,
+      frameSizeId: SAMPLE_MAP_PAYLOAD.frameSizeId,
+      woodFinishId: SAMPLE_MAP_PAYLOAD.woodFinishId,
+      reliefMaterialId: SAMPLE_MAP_PAYLOAD.reliefMaterialId,
+      baseThicknessMm: SAMPLE_MAP_PAYLOAD.baseThicknessMm,
+      maxReliefHeightMm: SAMPLE_MAP_PAYLOAD.maxReliefHeightMm,
+      exaggeration: SAMPLE_MAP_PAYLOAD.exaggeration,
+      smoothing: SAMPLE_MAP_PAYLOAD.smoothing,
+      resolution: SAMPLE_MAP_PAYLOAD.resolution,
+      contourLayers: SAMPLE_MAP_PAYLOAD.contourLayers,
+      buildingScale: SAMPLE_MAP_PAYLOAD.buildingScale,
+      plaqueTitle: SAMPLE_MAP_PAYLOAD.plaqueTitle,
+      plaqueSubtitle: SAMPLE_MAP_PAYLOAD.plaqueSubtitle,
+      layers: {
+        elevation: false,
+        water: true,
+        greenery: false,
+        roads: true,
+        buildings: false,
+      },
+      colorStyle: 'natural',
+      waterCutout: true,
+    });
+
+    const roadPos = decodeFloat32Base64(preview.layers.roads.positionsBase64);
+    expect(roadPos.length).toBeGreaterThan(0);
+
+    let riversideInWater = 0;
+    let riversideUpper = 0;
+    let riversideLower = 0;
+    let riversideMaxCenterX = -Infinity;
+    let implicitBridgeInWater = 0;
+    let explicitBridgeInWater = 0;
+
+    for (let i = 0; i < roadPos.length; i += 9) {
+      const xs = [roadPos[i], roadPos[i + 3], roadPos[i + 6]];
+      const ys = [roadPos[i + 1], roadPos[i + 4], roadPos[i + 7]];
+      const minX = Math.min(...xs);
+      const maxX = Math.max(...xs);
+      const avgX = (xs[0] + xs[1] + xs[2]) / 3;
+      const avgY = (ys[0] + ys[1] + ys[2]) / 3;
+      const overlapsRiverInterior = maxX > -0.025 && minX < 0.025;
+
+      if (avgY > 0.23 && avgY < 0.27) {
+        if (overlapsRiverInterior) implicitBridgeInWater++;
+      } else if (avgY < -0.23 && avgY > -0.27) {
+        if (overlapsRiverInterior) explicitBridgeInWater++;
+      } else {
+        // Strictly the riverside N-S road
+        if (Math.abs(avgY) < 0.18) {
+          if (overlapsRiverInterior) riversideInWater++;
+          if (avgX > riversideMaxCenterX) riversideMaxCenterX = avgX;
+        }
+        if (avgY > 0.3) riversideUpper++;
+        if (avgY < -0.3) riversideLower++;
+      }
+    }
+
+    expect(riversideInWater).toBe(0);
+    expect(riversideMaxCenterX).toBeLessThan(-0.04);
+    expect(riversideUpper).toBeGreaterThan(0);
+    expect(riversideLower).toBeGreaterThan(0);
+    expect(implicitBridgeInWater).toBeGreaterThan(0);
+    expect(explicitBridgeInWater).toBeGreaterThan(0);
   });
 
   it('proxies place search via GET /api/v1/maps/search with caching (SIG-030)', async () => {
