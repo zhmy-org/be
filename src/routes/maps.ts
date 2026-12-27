@@ -116,6 +116,9 @@ const mapRequestSchema = z.object({
   customPlatesY: z.number().int().min(1).max(8).optional(),
   markerMount: z.enum(['socket', 'raised']).default('socket'),
   mapProvider: z.enum(['overpass', 'overture']).default('overture'),
+  filamentColorCount: z.union([z.literal(1), z.literal(2), z.literal(3)]).default(1),
+  roadColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  buildingColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
 });
 
 const exportRequestSchema = mapRequestSchema.extend({
@@ -363,6 +366,9 @@ export async function registerMapRoutes(
         customPlatesY: data.customPlatesY,
         markerMount: data.markerMount,
         mapProvider: data.mapProvider,
+        filamentColorCount: data.filamentColorCount,
+        roadColorHex: data.roadColorHex,
+        buildingColorHex: data.buildingColorHex,
       };
 
       const previewKey = buildPreviewCacheKey(data.bounds, settings, opts.offlineMapFallback);
@@ -437,6 +443,9 @@ export async function registerMapRoutes(
         customPlatesY: data.customPlatesY,
         markerMount: data.markerMount,
         mapProvider: data.mapProvider,
+        filamentColorCount: data.filamentColorCount,
+        roadColorHex: data.roadColorHex,
+        buildingColorHex: data.buildingColorHex,
       };
 
       const aspectRatio = frame.innerWidthMm / frame.innerHeightMm;
@@ -506,6 +515,9 @@ export async function registerMapRoutes(
         customPlatesY: data.customPlatesY,
         markerMount: data.markerMount,
         mapProvider: data.mapProvider,
+        filamentColorCount: data.filamentColorCount,
+        roadColorHex: data.roadColorHex,
+        buildingColorHex: data.buildingColorHex,
       };
 
       const slug = slugifyFilename(settings.plaqueTitle || 'zmi-map');
@@ -564,14 +576,34 @@ export async function registerMapRoutes(
       );
       try {
         if (data.format === '3mf') {
+          const fc = settings.filamentColorCount ?? 1;
+          const roadHex = fc >= 2 ? (settings.roadColorHex ?? material.roadHex) : material.hex;
+          const bldgHex = fc >= 3 ? (settings.buildingColorHex ?? material.hex) : material.hex;
+          const isNat = settings.colorStyle === 'natural';
           const threeMfBuffer = buildMultiPart3mf(
             [
-              { name: 'Base', geometry: built.baseGeometry },
-              { name: 'Water', geometry: built.waterGeometry },
-              { name: 'Parks', geometry: built.parksGeometry },
-              { name: 'Roads', geometry: built.roadsGeometry },
-              { name: 'Buildings', geometry: built.buildingsGeometry },
-              { name: 'Markers', geometry: built.markersGeometry },
+              { name: 'Base', geometry: built.baseGeometry, colorHex: material.hex },
+              {
+                name: 'Water',
+                geometry: built.waterGeometry,
+                colorHex: isNat ? '#2a7ab8' : material.hex,
+              },
+              {
+                name: 'Parks',
+                geometry: built.parksGeometry,
+                colorHex: isNat ? '#5a8f54' : material.hex,
+              },
+              {
+                name: 'Roads',
+                geometry: built.roadsGeometry,
+                colorHex: isNat ? '#5e646c' : roadHex,
+              },
+              {
+                name: 'Buildings',
+                geometry: built.buildingsGeometry,
+                colorHex: isNat ? '#9ea4ac' : bldgHex,
+              },
+              { name: 'Markers', geometry: built.markersGeometry, colorHex: '#c83e37' },
             ],
             `zmi_radionica-${slug}`
           );

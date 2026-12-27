@@ -4,6 +4,7 @@ import type * as THREE from 'three';
 export interface ThreeMfPart {
   name: string;
   geometry: THREE.BufferGeometry;
+  colorHex?: string;
 }
 
 const CRC32_TABLE = new Uint32Array(256);
@@ -101,7 +102,12 @@ function escapeXml(value: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function serializeMeshObject(id: number, name: string, rawGeom: THREE.BufferGeometry): string | null {
+function serializeMeshObject(
+  id: number,
+  name: string,
+  rawGeom: THREE.BufferGeometry,
+  materialAttr?: string
+): string | null {
   const geom = rawGeom.index ? rawGeom.toNonIndexed() : rawGeom;
   try {
     const pos = geom.getAttribute('position') as THREE.BufferAttribute | undefined;
@@ -139,7 +145,7 @@ function serializeMeshObject(id: number, name: string, rawGeom: THREE.BufferGeom
 
     if (trianglesXml.length === 0) return null;
     return [
-      `    <object id="${id}" type="model" name="${escapeXml(name)}">`,
+      `    <object id="${id}" type="model" name="${escapeXml(name)}"${materialAttr ?? ''}>`,
       `      <mesh>`,
       `        <vertices>${verticesXml.join('')}</vertices>`,
       `        <triangles>${trianglesXml.join('')}</triangles>`,
@@ -172,15 +178,41 @@ const RELS_XML = `<?xml version="1.0" encoding="UTF-8"?>
 export function buildMultiPart3mf(parts: ThreeMfPart[], assemblyName: string): Buffer {
   const objectXmls: string[] = [];
   const componentIds: number[] = [];
+  const baseMatEntries: Array<{ name: string; displayColor: string }> = [];
+  const colorIndexMap = new Map<string, number>();
+
+  const registerColor = (name: string, rawHex?: string): number | null => {
+    if (!rawHex || !/^#[0-9a-fA-F]{6}$/.test(rawHex)) return null;
+    const norm = `${rawHex.toUpperCase()}FF`;
+    const existing = colorIndexMap.get(norm);
+    if (existing !== undefined) return existing;
+    const idx = baseMatEntries.length;
+    colorIndexMap.set(norm, idx);
+    baseMatEntries.push({ name: `${name} (${rawHex.toUpperCase()})`, displayColor: norm });
+    return idx;
+  };
 
   let nextId = 1;
   for (const part of parts) {
-    const objXml = serializeMeshObject(nextId, part.name, part.geometry);
+    const pIndex = registerColor(part.name, part.colorHex);
+    const matAttr = pIndex !== null ? ` pid="200" pindex="${pIndex}"` : '';
+    const objXml = serializeMeshObject(nextId, part.name, part.geometry, matAttr);
     if (!objXml) continue;
     objectXmls.push(objXml);
     componentIds.push(nextId);
     nextId++;
   }
+
+  const baseMaterialsXml =
+    baseMatEntries.length > 0
+      ? [
+          `    <basematerials id="200">`,
+          ...baseMatEntries.map(
+            (m) => `      <base name="${escapeXml(m.name)}" displaycolor="${m.displayColor}" />`
+          ),
+          `    </basematerials>`,
+        ]
+      : [];
 
   const assemblyId = 100;
   const safeName = escapeXml(assemblyName || 'zmi-radionica-map');
@@ -194,6 +226,7 @@ export function buildMultiPart3mf(parts: ThreeMfPart[], assemblyName: string): B
     `  <metadata name="Title">${safeName}</metadata>`,
     `  <metadata name="Designer">zmi_radionica</metadata>`,
     `  <resources>`,
+    ...baseMaterialsXml,
     ...objectXmls,
     `    <object id="${assemblyId}" type="model" name="${safeName}">`,
     `      <components>`,

@@ -1202,6 +1202,10 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       headers: { cookie: adminCookie },
       payload: {
         ...SAMPLE_MAP_PAYLOAD,
+        colorStyle: 'material',
+        filamentColorCount: 3,
+        roadColorHex: '#cfa247',
+        buildingColorHex: '#f4f1ea',
         baseThicknessMm: 1.6,
         buildingScale: 1.0,
         mapProvider: 'overpass',
@@ -1231,10 +1235,37 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     expect(entries.has('_rels/.rels')).toBe(true);
     const modelXml = entries.get('3D/3dmodel.model') ?? '';
     expect(modelXml).toContain('unit="millimeter"');
+    expect(modelXml).toContain('<basematerials id="200">');
+    expect(modelXml).toContain('#CFA247FF');
+    expect(modelXml).toContain('#F4F1EAFF');
     expect(modelXml).toContain('name="Base"');
     expect(modelXml).toContain('name="Roads"');
     expect(modelXml).toContain('name="Buildings"');
     expect(modelXml).toContain('<components>');
+
+    // Verify Job Sheet JSON reflects selected 3-color filament assignments
+    const jsonRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        colorStyle: 'material',
+        filamentColorCount: 3,
+        roadColorHex: '#cfa247',
+        buildingColorHex: '#f4f1ea',
+        format: 'json',
+      },
+    });
+    expect(jsonRes.statusCode).toBe(200);
+    const jsonSpec = jsonRes.json() as {
+      filamentColors: { count: number; roadHex: string; buildingHex: string };
+    };
+    expect(jsonSpec.filamentColors).toMatchObject({
+      count: 3,
+      roadHex: '#cfa247',
+      buildingHex: '#f4f1ea',
+    });
 
     // Verify thin 1.8mm base single-color STL remains grounded & support-free
     const printRes = await app.inject({
