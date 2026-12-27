@@ -63,7 +63,8 @@ function scanGeometryOverhangs(
     const ny = abz * acx - abx * acz;
     const nz = abx * acy - aby * acx;
     const len = Math.hypot(nx, ny, nz);
-    if (len < 1e-9) continue;
+    // Ignore degenerate/collinear triangles (< 5e-5 mm^2) whose float32 cross product can flip sign
+    if (len < 1e-4) continue;
 
     if (nz / len < -0.5 && triMinZ > minZThreshold && triMaxZ > maxZThreshold) {
       overhangs++;
