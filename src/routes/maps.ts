@@ -4,15 +4,16 @@ import { requireAuth, requireRole } from '../auth/middleware.js';
 import { TtlCache } from '../map-engine/cache.js';
 import {
   calculatePriceRsd,
-  findFrameSize,
   findReliefMaterial,
   findWoodFinish,
+  resolveFrameSize,
 } from '../map-engine/catalog.js';
 import { fetchTerrainGrid } from '../map-engine/elevation.js';
 import { computeBoundsDimensionsKm } from '../map-engine/geocoder.js';
 import { encode16BitGrayscalePng } from '../map-engine/heightmapExporter.js';
 import {
   MAX_PREVIEW_GRID,
+  buildMarkerPinsGeometries,
   buildTier1Preview,
   buildUnifiedMapMeshes,
 } from '../map-engine/meshBuilder.js';
@@ -109,10 +110,13 @@ const mapRequestSchema = z.object({
   colorStyle: z.enum(['material', 'natural']).default('natural'),
   waterCutout: z.boolean().default(false),
   markers: z.array(markerSchema).max(5).default([]),
+  customPlatesX: z.number().int().min(1).max(8).optional(),
+  customPlatesY: z.number().int().min(1).max(8).optional(),
+  markerMount: z.enum(['socket', 'raised']).default('socket'),
 });
 
 const exportRequestSchema = mapRequestSchema.extend({
-  format: z.enum(['stl', 'png', 'svg', 'json']),
+  format: z.enum(['stl', 'pins-stl', 'png', 'svg', 'json']),
 });
 
 const searchQuerySchema = z.object({
@@ -139,6 +143,9 @@ function buildPreviewCacheKey(
     offline ? 'off' : 'live',
     quantizeBoundsKey(bounds),
     settings.frameSizeId,
+    settings.customPlatesX ?? '',
+    settings.customPlatesY ?? '',
+    settings.markerMount ?? 'socket',
     settings.woodFinishId,
     settings.reliefMaterialId,
     settings.baseThicknessMm,
@@ -313,7 +320,11 @@ export async function registerMapRoutes(
       }
 
       const data = parsed.data;
-      const frame = findFrameSize(data.frameSizeId);
+      const frame = resolveFrameSize(
+        data.frameSizeId,
+        data.customPlatesX,
+        data.customPlatesY
+      );
       const wood = findWoodFinish(data.woodFinishId);
       const material = findReliefMaterial(data.reliefMaterialId);
       if (!frame || !wood || !material) {
@@ -338,6 +349,9 @@ export async function registerMapRoutes(
         colorStyle: data.colorStyle,
         waterCutout: data.waterCutout,
         markers: data.markers,
+        customPlatesX: data.customPlatesX,
+        customPlatesY: data.customPlatesY,
+        markerMount: data.markerMount,
       };
 
       const previewKey = buildPreviewCacheKey(data.bounds, settings, opts.offlineMapFallback);
@@ -377,7 +391,11 @@ export async function registerMapRoutes(
       }
 
       const data = parsed.data;
-      const frame = findFrameSize(data.frameSizeId);
+      const frame = resolveFrameSize(
+        data.frameSizeId,
+        data.customPlatesX,
+        data.customPlatesY
+      );
       const wood = findWoodFinish(data.woodFinishId);
       const material = findReliefMaterial(data.reliefMaterialId);
       if (!frame || !wood || !material) {
@@ -404,6 +422,9 @@ export async function registerMapRoutes(
         colorStyle: data.colorStyle,
         waterCutout: data.waterCutout,
         markers: data.markers,
+        customPlatesX: data.customPlatesX,
+        customPlatesY: data.customPlatesY,
+        markerMount: data.markerMount,
       };
 
       const aspectRatio = frame.innerWidthMm / frame.innerHeightMm;
@@ -440,7 +461,11 @@ export async function registerMapRoutes(
       }
 
       const data = parsed.data;
-      const frame = findFrameSize(data.frameSizeId);
+      const frame = resolveFrameSize(
+        data.frameSizeId,
+        data.customPlatesX,
+        data.customPlatesY
+      );
       const wood = findWoodFinish(data.woodFinishId);
       const material = findReliefMaterial(data.reliefMaterialId);
       if (!frame || !wood || !material) {
@@ -465,10 +490,32 @@ export async function registerMapRoutes(
         colorStyle: data.colorStyle,
         waterCutout: data.waterCutout,
         markers: data.markers,
+        customPlatesX: data.customPlatesX,
+        customPlatesY: data.customPlatesY,
+        markerMount: data.markerMount,
       };
 
       const slug = slugifyFilename(settings.plaqueTitle || 'zmi-map');
       const priceRsd = calculatePriceRsd(frame, wood, material);
+
+      if (data.format === 'pins-stl') {
+        if (!settings.markers || settings.markers.length === 0) {
+          return reply.code(400).send({ error: 'No markers placed to export pins STL' });
+        }
+        const pinGeoms = buildMarkerPinsGeometries(frame, settings);
+        try {
+          const pinsStl = buildBinaryStl(
+            pinGeoms,
+            `zmi_radionica ${slug} pins (${frame.innerWidthMm}x${frame.innerHeightMm}mm)`
+          );
+          return reply
+            .header('Content-Disposition', `attachment; filename="${slug}-pins.stl"`)
+            .type('application/octet-stream')
+            .send(pinsStl);
+        } finally {
+          pinGeoms.forEach((g) => g.dispose());
+        }
+      }
 
       if (data.format === 'json') {
         const jsonSpec = buildWorkshopJobSpec({

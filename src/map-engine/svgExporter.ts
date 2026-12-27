@@ -1,3 +1,4 @@
+import { getMarkerSocketSpec } from './catalog.js';
 import { getMarkerIconOutline } from './markerIcons.js';
 import type { CityData, FabricationSettings, FrameSize, GeoBounds } from './types.js';
 
@@ -206,6 +207,8 @@ export function buildUnifiedSvg(params: {
   if (bounds && settings.markers && settings.markers.length > 0) {
     const lonSpan = bounds.east - bounds.west;
     const latSpan = bounds.north - bounds.south;
+    const socketSpec = getMarkerSocketSpec(frame);
+    const isSocketMode = (settings.markerMount ?? 'socket') === 'socket';
     if (lonSpan > 0 && latSpan > 0) {
       const markerPolys: string[] = [];
       for (const m of settings.markers) {
@@ -222,6 +225,11 @@ export function buildUnifiedSvg(params: {
         markerPolys.push(
           `    <polygon data-marker-id="${escapeXml(m.id)}" data-icon="${m.icon}" fill="${safeColor}" points="${pts}" />`
         );
+        if (isSocketMode) {
+          markerPolys.push(
+            `    <circle data-marker-socket="${escapeXml(m.id)}" cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="${(socketSpec.holeDiameterMm / 2).toFixed(2)}" fill="none" stroke="#111" stroke-width="0.25" />`
+          );
+        }
       }
       if (markerPolys.length > 0) {
         groups.push(

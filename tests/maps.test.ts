@@ -2,13 +2,18 @@ import { describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { MemoryAuthRepository } from '../src/auth/memoryRepository.js';
 import { hashPassword } from '../src/auth/password.js';
-import { findFrameSize } from '../src/map-engine/catalog.js';
+import { findFrameSize, getMarkerSocketSpec, resolveFrameSize } from '../src/map-engine/catalog.js';
 import {
   MAX_ELEVATION_TILES,
   chooseOptimalZoom,
   computeTileSpan,
 } from '../src/map-engine/elevation.js';
-import { MAX_PREVIEW_GRID, buildTier1Preview, buildUnifiedMapMeshes } from '../src/map-engine/meshBuilder.js';
+import {
+  MAX_PREVIEW_GRID,
+  buildMarkerPinsGeometries,
+  buildTier1Preview,
+  buildUnifiedMapMeshes,
+} from '../src/map-engine/meshBuilder.js';
 import { analyzePrintability } from '../src/map-engine/printabilityCheck.js';
 import { assembleMultipolygonRings, buildOverpassQuery } from '../src/map-engine/overpass.js';
 import type { CityData, TerrainGrid, Tier1PreviewResponse } from '../src/map-engine/types.js';
@@ -625,7 +630,7 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       payload: { ...SAMPLE_MAP_PAYLOAD, format: 'svg' },
     });
     expect(svgRes.statusCode).toBe(200);
-    expect(svgRes.body).toContain('width="270mm"');
+    expect(svgRes.body).toContain('width="240mm"');
     expect(svgRes.body).toContain('<g id="water-cutout"');
 
     // Admin -> 200 JSON job spec
@@ -797,8 +802,8 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
         const x = bPos.getX(i);
         if (x > maxBldgX) maxBldgX = x;
       }
-      // Land building ends at x=0.25 -> (0.25 - 0.5) * 270 = -67.5 mm
-      expect(maxBldgX).toBeLessThan(-60);
+      // Land building ends at x=0.25 -> (0.25 - 0.5) * 240 = -60 mm
+      expect(maxBldgX).toBeLessThan(-55);
     } finally {
       builtCutout.allExportGeometries.forEach((g) => g.dispose());
     }
@@ -952,6 +957,205 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     expect(body.printability.minZMm).toBe(0);
     expect(body.printability.nonBridgeOverhangTriangles).toBe(0);
     expect(body.printability.isSupportFreeNonBridge).toBe(true);
+
+    await app.close();
+  });
+
+  it('cuts crisp negative pin sockets into base STL with 0 non-bridge overhangs and scales Small/Large pegs', () => {
+    const bounds = SAMPLE_MAP_PAYLOAD.bounds;
+    const marker = {
+      id: 'm-sock',
+      icon: 'home' as const,
+      lat: (bounds.north + bounds.south) / 2,
+      lng: (bounds.east + bounds.west) / 2,
+      color: '#c83e37',
+      sizeMm: 14,
+      heightMm: 4.5,
+    };
+
+    for (const [frameId, expectedHoleMm] of [
+      ['30x30', 3.35],
+      ['54x54', 4.35],
+    ] as const) {
+      const frame = resolveFrameSize(frameId)!;
+      expect(getMarkerSocketSpec(frame).holeDiameterMm).toBe(expectedHoleMm);
+
+      const built = buildUnifiedMapMeshes(
+        null,
+        null,
+        frame,
+        {
+          mode: 'city',
+          frameSizeId: frameId,
+          woodFinishId: 'oak',
+          reliefMaterialId: 'pla-ivory',
+          baseThicknessMm: 3.5,
+          maxReliefHeightMm: 14,
+          exaggeration: 1.4,
+          smoothing: 1,
+          resolution: 64,
+          contourLayers: 8,
+          buildingScale: 1.0,
+          plaqueTitle: 'Socket Test',
+          plaqueSubtitle: '',
+          layers: {
+            elevation: false,
+            water: false,
+            greenery: false,
+            roads: false,
+            buildings: false,
+          },
+          colorStyle: 'natural',
+          waterCutout: false,
+          markerMount: 'socket',
+          markers: [marker],
+        },
+        bounds
+      );
+      try {
+        expect(built.markersGeometry.getAttribute('position').count).toBe(0);
+        const report = analyzePrintability(built);
+        expect(report.minZMm).toBe(0);
+        expect(report.nonBridgeOverhangTriangles).toBe(0);
+        expect(report.isSupportFreeNonBridge).toBe(true);
+
+        // Verify exact 16-sided circle vertices at radius = expectedHoleMm / 2 around (0, 0)
+        const expectedR = expectedHoleMm / 2;
+        const pos = built.baseGeometry.getAttribute('position');
+        let ringVerts = 0;
+        for (let i = 0; i < pos.count; i++) {
+          const r = Math.hypot(pos.getX(i), pos.getY(i));
+          if (Math.abs(r - expectedR) < 0.05) ringVerts++;
+        }
+        expect(ringVerts).toBeGreaterThanOrEqual(16);
+      } finally {
+        built.allExportGeometries.forEach((g) => g.dispose());
+      }
+    }
+  });
+
+  it('exports support-free upside-down Pins STL and rejects empty markers', async () => {
+    const { app, login } = await setupAppWithUsers();
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+
+    const emptyRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, markers: [], format: 'pins-stl' },
+    });
+    expect(emptyRes.statusCode).toBe(400);
+
+    const markerPayload = {
+      ...SAMPLE_MAP_PAYLOAD,
+      markers: [
+        {
+          id: 'm1',
+          icon: 'flag' as const,
+          lat: 44.9,
+          lng: 21.418,
+          color: '#c83e37',
+          sizeMm: 14,
+          heightMm: 4.5,
+        },
+        {
+          id: 'm2',
+          icon: 'star' as const,
+          lat: 44.895,
+          lng: 21.41,
+          color: '#eab308',
+          sizeMm: 12,
+          heightMm: 4.0,
+        },
+      ],
+    };
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: { ...markerPayload, format: 'pins-stl' },
+    });
+    expect(res.statusCode).toBe(200);
+    const stlBuf = res.rawPayload;
+    expect(stlBuf.length).toBeGreaterThan(84);
+    const triCount = stlBuf.readUInt32LE(80);
+    expect(stlBuf.length).toBe(84 + triCount * 50);
+
+    // Check zero downward overhangs above Z=0 on pin geometries
+    const frame = resolveFrameSize('30x30')!;
+    const geoms = buildMarkerPinsGeometries(frame, {
+      ...markerPayload,
+      markerMount: 'socket',
+    });
+    try {
+      let minZ = Infinity;
+      let overhangs = 0;
+      for (const raw of geoms) {
+        const g = raw.index ? raw.toNonIndexed() : raw;
+        const pos = g.getAttribute('position');
+        const arr = pos.array;
+        for (let t = 0; t < Math.floor(pos.count / 3); t++) {
+          const i = t * 9;
+          const [ax, ay, az, bx, by, bz, cx, cy, cz] = arr.slice(i, i + 9);
+          const triMinZ = Math.min(az, bz, cz);
+          if (triMinZ < minZ) minZ = triMinZ;
+          const abx = bx - ax, aby = by - ay, abz = bz - az;
+          const acx = cx - ax, acy = cy - ay, acz = cz - az;
+          const nx = aby * acz - abz * acy;
+          const ny = abz * acx - abx * acz;
+          const nz = abx * acy - aby * acx;
+          const len = Math.hypot(nx, ny, nz);
+          if (len > 1e-4 && nz / len < -0.5 && triMinZ > 0.15) overhangs++;
+        }
+        if (g !== raw) g.dispose();
+      }
+      expect(Math.abs(minZ)).toBeLessThan(0.01);
+      expect(overhangs).toBe(0);
+    } finally {
+      geoms.forEach((g) => g.dispose());
+    }
+
+    await app.close();
+  });
+
+  it('supports custom X2D multi-plate frame sizes up to 8x8 (1920x1920mm insert)', async () => {
+    const custom8x8 = resolveFrameSize('custom', 8, 8)!;
+    expect(custom8x8.innerWidthMm).toBe(1920);
+    expect(custom8x8.innerHeightMm).toBe(1920);
+    expect(custom8x8.outerWidthMm).toBe(2000);
+    expect(custom8x8.outerHeightMm).toBe(2000);
+    expect(getMarkerSocketSpec(custom8x8).tier).toBe('large');
+
+    // Legacy IDs still resolve cleanly
+    expect(resolveFrameSize('30x40')?.id).toBe('54x30');
+    expect(resolveFrameSize('40x50')?.id).toBe('54x54');
+
+    const { app, login } = await setupAppWithUsers();
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+
+    const jsonRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        frameSizeId: 'custom',
+        customPlatesX: 8,
+        customPlatesY: 8,
+        format: 'json',
+      },
+    });
+    expect(jsonRes.statusCode).toBe(200);
+    const spec = jsonRes.json() as {
+      plates: { cols: number; rows: number; tileMm: number };
+      woodFrameCutListMm: { innerInsertWidthMm: number; outerWidthMm: number };
+      markerSocketSpec: { tier: string; holeDiameterMm: number };
+    };
+    expect(spec.plates).toEqual({ cols: 8, rows: 8, tileMm: 240 });
+    expect(spec.woodFrameCutListMm.innerInsertWidthMm).toBe(1920);
+    expect(spec.woodFrameCutListMm.outerWidthMm).toBe(2000);
+    expect(spec.markerSocketSpec).toMatchObject({ tier: 'large', holeDiameterMm: 4.35 });
 
     await app.close();
   });

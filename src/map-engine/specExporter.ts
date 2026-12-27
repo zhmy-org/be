@@ -1,3 +1,4 @@
+import { X2D_TILE_MM, getMarkerSocketSpec } from './catalog.js';
 import { computeBoundsDimensionsKm } from './geocoder.js';
 import type {
   FabricationSettings,
@@ -75,6 +76,13 @@ export function buildWorkshopJobSpec(params: {
       estimatedPriceRsd: priceRsd,
       estimatedPriceEur: Math.round(priceRsd / 117.2),
     },
+    plates: {
+      cols: frame.platesX ?? 1,
+      rows: frame.platesY ?? 1,
+      tileMm: X2D_TILE_MM,
+    },
+    markerMount: settings.markerMount ?? 'socket',
+    markerSocketSpec: getMarkerSocketSpec(frame),
     markers: (settings.markers ?? [])
       .map((m) => {
         const lonSpan = bounds.east - bounds.west;

@@ -23,7 +23,7 @@ const orderItemSchema = z.object({
   woodFinishLabel: z.string().trim().min(1).max(60),
   materialLabel: z.string().trim().min(1).max(80),
   dimensionsMm: z.string().trim().min(1).max(80),
-  priceRsd: z.number().int().min(100).max(500000),
+  priceRsd: z.number().int().min(100).max(2000000),
   mapConfig: z.record(z.string(), z.unknown()),
 });
 

@@ -1,5 +1,10 @@
 import * as THREE from 'three';
-import { calculatePriceRsd, findFrameSize, findReliefMaterial, findWoodFinish } from './catalog.js';
+import {
+  calculatePriceRsd,
+  findReliefMaterial,
+  findWoodFinish,
+  getMarkerSocketSpec,
+} from './catalog.js';
 import { smoothGrid } from './elevation.js';
 import { getMarkerIconOutline } from './markerIcons.js';
 import type {
@@ -218,7 +223,8 @@ function createSlopedRoadRibbon(
   sampleZ: (nx: number, ny: number) => number,
   heightAboveMm: number,
   sinkBelowMm = 0.5,
-  sampleBotZ?: (nx: number, ny: number) => number
+  sampleBotZ?: (nx: number, ny: number) => number,
+  skipSegment?: (ax: number, ay: number, bx: number, by: number) => boolean
 ): THREE.BufferGeometry | null {
   if (points.length < 2) return null;
   const halfW = roadWidthMm / 2;
@@ -249,6 +255,7 @@ function createSlopedRoadRibbon(
     const dy = by - ay;
     const len = Math.hypot(dx, dy);
     if (len < 0.2) continue;
+    if (skipSegment && skipSegment(ax, ay, bx, by)) continue;
 
     const nx = (-dy / len) * halfW;
     const ny = (dx / len) * halfW;
@@ -1019,10 +1026,104 @@ function buildUnifiedInternal(
     }
   };
 
+  // Prepare negative glue-in pin sockets (STL export only, default markerMount === 'socket')
+  const markerMount = settings.markerMount ?? 'socket';
+  const socketSpec = getMarkerSocketSpec(frame);
+  const socketRadiusMm = socketSpec.holeDiameterMm / 2;
+  interface MarkerSocketPlan {
+    cx: number;
+    cy: number;
+    nx: number;
+    ny: number;
+    radiusMm: number;
+    box?: { cMin: number; cMax: number; rMin: number; rMax: number };
+  }
+  const markerSockets: MarkerSocketPlan[] = [];
+  const socketCellSkip = new Uint8Array(cellCols * cellRows);
+  const usedSocketBoxes: Array<{ cMin: number; cMax: number; rMin: number; rMax: number }> = [];
+
+  if (!openShell && markerMount === 'socket' && bounds && settings.markers && settings.markers.length > 0) {
+    const lonSpan = bounds.east - bounds.west;
+    const latSpan = bounds.north - bounds.south;
+    if (lonSpan > 0 && latSpan > 0) {
+      const cellW = widthMm / cellCols;
+      const cellH = heightMm / cellRows;
+      for (const m of settings.markers) {
+        const nx = (m.lng - bounds.west) / lonSpan;
+        const ny = (bounds.north - m.lat) / latSpan;
+        if (nx < 0 || nx > 1 || ny < 0 || ny > 1) continue;
+        if (
+          settings.layers.water &&
+          settings.waterCutout &&
+          sampleWaterSdf(nx, ny) < 0
+        ) {
+          continue;
+        }
+        const cx = (nx - 0.5) * widthMm;
+        const cy = (0.5 - ny) * heightMm;
+        const padMm = socketRadiusMm + 0.6;
+        const cMin = Math.max(1, Math.min(cellCols - 2, Math.floor((cx - padMm + widthMm / 2) / cellW)));
+        const cMax = Math.max(cMin + 1, Math.min(cellCols - 1, Math.ceil((cx + padMm + widthMm / 2) / cellW)));
+        const rMin = Math.max(1, Math.min(cellRows - 2, Math.floor((heightMm / 2 - (cy + padMm)) / cellH)));
+        const rMax = Math.max(rMin + 1, Math.min(cellRows - 1, Math.ceil((heightMm / 2 - (cy - padMm)) / cellH)));
+
+        let overlapsBox = false;
+        for (const ub of usedSocketBoxes) {
+          if (cMin <= ub.cMax && cMax >= ub.cMin && rMin <= ub.rMax && rMax >= ub.rMin) {
+            overlapsBox = true;
+            break;
+          }
+        }
+        let touchesWater = false;
+        for (let r = rMin; r <= rMax && !touchesWater; r++) {
+          for (let c = cMin; c <= cMax; c++) {
+            if (waterVertSdf[r * cols + c] < 0) {
+              touchesWater = true;
+              break;
+            }
+          }
+        }
+
+        if (!overlapsBox && !touchesWater) {
+          const box = { cMin, cMax, rMin, rMax };
+          usedSocketBoxes.push(box);
+          for (let r = rMin; r < rMax; r++) {
+            for (let c = cMin; c < cMax; c++) {
+              socketCellSkip[r * cellCols + c] = 1;
+            }
+          }
+          markerSockets.push({ cx, cy, nx, ny, radiusMm: socketRadiusMm, box });
+        } else {
+          // Near shoreline or overlapping box: subtract circular SDF hole into waterVertSdf for Marching Squares
+          const rNormX = socketRadiusMm / widthMm;
+          const rNormY = socketRadiusMm / heightMm;
+          for (let r = Math.max(0, rMin - 1); r <= Math.min(cellRows, rMax + 1); r++) {
+            const vy = r / cellRows;
+            for (let c = Math.max(0, cMin - 1); c <= Math.min(cellCols, cMax + 1); c++) {
+              const vx = c / cellCols;
+              const dMm = Math.hypot((vx - nx) * widthMm, (vy - ny) * heightMm);
+              const holeSdf = (dMm - socketRadiusMm) / Math.max(widthMm, heightMm);
+              const idx = r * cols + c;
+              if (holeSdf < waterVertSdf[idx]) {
+                waterVertSdf[idx] = holeSdf;
+              }
+            }
+          }
+          void rNormX;
+          void rNormY;
+          markerSockets.push({ cx, cy, nx, ny, radiusMm: socketRadiusMm });
+        }
+      }
+    }
+  }
+
   for (let r = 0; r < cellRows; r++) {
     const y0 = getY(r);
     const y1 = getY(r + 1);
     for (let c = 0; c < cellCols; c++) {
+      if (socketCellSkip[r * cellCols + c] === 1) {
+        continue;
+      }
       const tl = r * cols + c;
       const tr = tl + 1;
       const bl = tl + cols;
@@ -1173,6 +1274,81 @@ function buildUnifiedInternal(
     }
   }
 
+  // Stitch exact 16-sided cylindrical pin sockets into skipped terrain grid boxes
+  const SOCKET_SEGMENTS = 16;
+  for (const sock of markerSockets) {
+    if (!sock.box) continue;
+    const { cMin, cMax, rMin, rMax } = sock.box;
+    const perimeter: CellVert[] = [];
+    // CCW outer box perimeter: bottom (L->R), right (B->T), top (R->L), left (T->B)
+    for (let c = cMin; c < cMax; c++) perimeter.push(makeVert(rMax * cols + c, getX(c), getY(rMax)));
+    for (let r = rMax; r > rMin; r--) perimeter.push(makeVert(r * cols + cMax, getX(cMax), getY(r)));
+    for (let c = cMax; c > cMin; c--) perimeter.push(makeVert(rMin * cols + c, getX(c), getY(rMin)));
+    for (let r = rMin; r < rMax; r++) perimeter.push(makeVert(r * cols + cMin, getX(cMin), getY(r)));
+
+    const M = perimeter.length;
+    if (M < 4) continue;
+
+    const startAng = Math.atan2(perimeter[0].y - sock.cy, perimeter[0].x - sock.cx);
+    const circle: CellVert[] = [];
+    const centerC = Math.max(0, Math.min(cellCols, Math.round(sock.nx * cellCols)));
+    const centerR = Math.max(0, Math.min(cellRows, Math.round(sock.ny * cellRows)));
+    const cIdxCol = centerR * cols + centerC;
+    const cr = vertColorsR[cIdxCol];
+    const cg = vertColorsG[cIdxCol];
+    const cb = vertColorsB[cIdxCol];
+
+    for (let j = 0; j < SOCKET_SEGMENTS; j++) {
+      const ang = startAng + (j / SOCKET_SEGMENTS) * Math.PI * 2;
+      const cx = sock.cx + Math.cos(ang) * sock.radiusMm;
+      const cy = sock.cy + Math.sin(ang) * sock.radiusMm;
+      const vnx = cx / widthMm + 0.5;
+      const vny = 0.5 - cy / heightMm;
+      circle.push({
+        x: cx,
+        y: cy,
+        z: sampleZ(vnx, vny),
+        r: cr,
+        g: cg,
+        b: cb,
+      });
+    }
+
+    // Use earcut via THREE.ShapeUtils so off-center holes in rectangular grid boxes never invert winding
+    const holeVerts = [...circle].reverse();
+    const allVerts = [...perimeter, ...holeVerts];
+    const outer2d = perimeter.map((p) => new THREE.Vector2(p.x, p.y));
+    const hole2d = holeVerts.map((p) => new THREE.Vector2(p.x, p.y));
+    const faces = THREE.ShapeUtils.triangulateShape(outer2d, [hole2d]);
+
+    for (const [i0, i1, i2] of faces) {
+      let a = allVerts[i0];
+      let b = allVerts[i1];
+      let c = allVerts[i2];
+      const cross2d = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+      if (cross2d < 0) {
+        const tmp = b;
+        b = c;
+        c = tmp;
+      }
+      pushTriC(
+        a.x, a.y, a.z, a.r, a.g, a.b,
+        b.x, b.y, b.z, b.r, b.g, b.b,
+        c.x, c.y, c.z, c.r, c.g, c.b
+      );
+      pushTriC(
+        a.x, a.y, 0, sideColor.r, sideColor.g, sideColor.b,
+        c.x, c.y, 0, sideColor.r, sideColor.g, sideColor.b,
+        b.x, b.y, 0, sideColor.r, sideColor.g, sideColor.b
+      );
+    }
+
+    // 16 inward-facing vertical socket walls down to Z=0
+    for (let j = 0; j < SOCKET_SEGMENTS; j++) {
+      emitWall(circle[(j + 1) % SOCKET_SEGMENTS], circle[j], 0);
+    }
+  }
+
   const baseGeometry = new THREE.BufferGeometry();
   baseGeometry.setAttribute(
     'position',
@@ -1201,10 +1377,40 @@ function buildUnifiedInternal(
     return sampleWaterSdf(cx, cy) < 0;
   };
 
+  const isPolygonNearSocket = (polygon: NormalizedPoint[]): boolean => {
+    if (markerSockets.length === 0 || polygon.length === 0) return false;
+    const box = toPolyBBox(polygon);
+    for (const sock of markerSockets) {
+      const clearMm = sock.radiusMm + 0.3;
+      const padX = clearMm / widthMm;
+      const padY = clearMm / heightMm;
+      if (
+        sock.nx < box.minX - padX ||
+        sock.nx > box.maxX + padX ||
+        sock.ny < box.minY - padY ||
+        sock.ny > box.maxY + padY
+      ) {
+        continue;
+      }
+      if (pointInPolyBBox(sock.nx, sock.ny, box)) return true;
+      for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+        const ax = (polygon[j].x - 0.5) * widthMm;
+        const ay = (0.5 - polygon[j].y) * heightMm;
+        const bx = (polygon[i].x - 0.5) * widthMm;
+        const by = (0.5 - polygon[i].y) * heightMm;
+        if (distToSegSq(sock.cx, sock.cy, ax, ay, bx, by) <= clearMm * clearMm) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const parkParts: THREE.BufferGeometry[] = [];
   if (settings.layers.greenery && !hasElevation && cityData) {
     for (const p of cityData.parks) {
       if (isCentroidInWater(p.polygon)) continue;
+      if (isPolygonNearSocket(p.polygon)) continue;
       const zBottom = openShell ? baseMm - 0.1 : 0;
       const depth = openShell ? 0.45 : baseMm + 0.35;
       const g = createPolygonPrism(p.polygon, widthMm, heightMm, zBottom, depth);
@@ -1325,6 +1531,19 @@ function buildUnifiedInternal(
             : road.tier === 'secondary'
               ? 1.25
               : 1.05;
+      const makeSkipRoadSeg =
+        markerSockets.length === 0
+          ? undefined
+          : (ax: number, ay: number, bx: number, by: number): boolean => {
+              const clearR = socketRadiusMm + roadW * 0.35;
+              const clearRSq = clearR * clearR;
+              for (const sock of markerSockets) {
+                if (distToSegSq(sock.cx, sock.cy, ax, ay, bx, by) < clearRSq) {
+                  return true;
+                }
+              }
+              return false;
+            };
       if (hasCutout && !road.isBridge) {
         const landMargin = Math.min(
           0.0045,
@@ -1339,7 +1558,8 @@ function buildUnifiedInternal(
           sampleZ,
           roadH,
           0.5,
-          groundBotZ
+          groundBotZ,
+          makeSkipRoadSeg
         );
         if (g) roadParts.push(g);
       } else if (road.isBridge) {
@@ -1351,7 +1571,8 @@ function buildUnifiedInternal(
           sampleZ,
           roadH,
           0.5,
-          bridgeSampleBotZ
+          bridgeSampleBotZ,
+          makeSkipRoadSeg
         );
         if (g) roadParts.push(g);
       } else {
@@ -1363,7 +1584,8 @@ function buildUnifiedInternal(
           sampleZ,
           roadH,
           0.5,
-          groundBotZ
+          groundBotZ,
+          makeSkipRoadSeg
         );
         if (g) roadParts.push(g);
       }
@@ -1404,6 +1626,7 @@ function buildUnifiedInternal(
 
     for (const b of cityData.buildings) {
       if (isCentroidInWater(b.polygon)) continue;
+      if (isPolygonNearSocket(b.polygon)) continue;
       let minZ = Infinity;
       let maxZ = -Infinity;
       for (const p of b.polygon) {
@@ -1435,9 +1658,16 @@ function buildUnifiedInternal(
   buildingParts.forEach((g) => g.dispose());
 
   // 3D-printable POI icon markers anchored cleanly onto sampleZ(nx, ny) (SIG-007)
+  // Preview (openShell === true) always renders colored raised markers;
+  // STL exports omit markersGeometry when markerMount === 'socket' (sockets cut in base, pins exported via pins-stl).
   const markerPositions: number[] = [];
   const markerColors: number[] = [];
-  if (bounds && settings.markers && settings.markers.length > 0) {
+  if (
+    (openShell || markerMount === 'raised') &&
+    bounds &&
+    settings.markers &&
+    settings.markers.length > 0
+  ) {
     const lonSpan = bounds.east - bounds.west;
     const latSpan = bounds.north - bounds.south;
     if (lonSpan > 0 && latSpan > 0) {
@@ -1520,6 +1750,54 @@ function buildUnifiedInternal(
     totalThicknessMm: actualMaxZ,
     waterCutoutCells,
   };
+}
+
+/**
+ * Builds support-free upside-down icon caps with vertical cylindrical glue-in pegs (flat at Z = 0).
+ */
+export function buildMarkerPinsGeometries(
+  frame: FrameSize,
+  settings: FabricationSettings
+): THREE.BufferGeometry[] {
+  const markers = settings.markers ?? [];
+  if (markers.length === 0) return [];
+  const spec = getMarkerSocketSpec(frame);
+  const pegR = spec.pegDiameterMm / 2;
+  const pegLen = spec.pegLengthMm;
+  const out: THREE.BufferGeometry[] = [];
+  let cursorX = 0;
+
+  for (let i = 0; i < markers.length; i++) {
+    const m = markers[i];
+    const capH = Math.max(2.2, Math.min(4.5, m.heightMm * 0.65));
+    const centerX = cursorX + m.sizeMm / 2;
+    cursorX += m.sizeMm + 6;
+
+    // Mirror X so flipping the pin upside-down onto the map preserves icon orientation
+    const rawOutline = getMarkerIconOutline(m.icon);
+    const pts = rawOutline.map(
+      (p) => new THREE.Vector2(-p.x * m.sizeMm, p.y * m.sizeMm)
+    );
+    pts.reverse();
+    if (pts.length < 3) continue;
+
+    const shape = new THREE.Shape(pts);
+    const capGeom = new THREE.ExtrudeGeometry(shape, {
+      depth: capH,
+      bevelEnabled: false,
+      curveSegments: 1,
+    });
+    capGeom.translate(centerX, 0, 0);
+    out.push(capGeom);
+
+    const pegTotalH = capH + pegLen;
+    const pegGeom = new THREE.CylinderGeometry(pegR, pegR, pegTotalH, 24);
+    pegGeom.rotateX(Math.PI / 2);
+    pegGeom.translate(centerX, 0, pegTotalH / 2);
+    out.push(pegGeom);
+  }
+
+  return out;
 }
 
 /**
@@ -1672,7 +1950,7 @@ export function buildTier1Preview(
 
   const wood = findWoodFinish(settings.woodFinishId);
   const material = findReliefMaterial(settings.reliefMaterialId);
-  const resolvedFrame = findFrameSize(frame.id) ?? frame;
+  const resolvedFrame = frame;
   const estimatedPriceRsd =
     wood && material ? calculatePriceRsd(resolvedFrame, wood, material) : resolvedFrame.priceRsd;
 

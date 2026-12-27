@@ -1,6 +1,14 @@
 export type MapMode = 'terrain' | 'city';
 export type ColorStyle = 'material' | 'natural';
 export type MarkerIconId = 'pin' | 'home' | 'heart' | 'star' | 'flag' | 'anchor';
+export type MarkerMount = 'socket' | 'raised';
+
+export interface MarkerSocketSpec {
+  tier: 'small' | 'large';
+  pegDiameterMm: number;
+  holeDiameterMm: number;
+  pegLengthMm: number;
+}
 
 export interface MapMarker {
   id: string;
@@ -39,6 +47,9 @@ export interface FrameSize {
   borderMm: number;
   depthMm: number;
   priceRsd: number;
+  platesX?: number;
+  platesY?: number;
+  isCustom?: boolean;
 }
 
 export interface WoodFinish {
@@ -81,6 +92,9 @@ export interface FabricationSettings {
   colorStyle: ColorStyle;
   waterCutout: boolean;
   markers?: MapMarker[];
+  customPlatesX?: number;
+  customPlatesY?: number;
+  markerMount?: MarkerMount;
 }
 
 export interface TerrainGrid {
