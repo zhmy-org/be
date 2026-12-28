@@ -118,17 +118,31 @@ export interface NormalizedPoint {
   y: number;
 }
 
+export type BuildingRoofShape =
+  | 'flat'
+  | 'gabled'
+  | 'hipped'
+  | 'half_hipped'
+  | 'pyramidal'
+  | 'dome'
+  | 'mansard'
+  | 'round'
+  | 'onion'
+  | 'conical'
+  | 'saltbox';
+
 export interface CityBuilding {
   id: string;
   polygon: NormalizedPoint[];
   holes?: NormalizedPoint[][];
   heightMeters: number;
+  roofShape?: BuildingRoofShape;
 }
 
 export interface CityRoad {
   id: string;
   points: NormalizedPoint[];
-  tier: 'motorway' | 'primary' | 'secondary' | 'residential';
+  tier: 'motorway' | 'primary' | 'secondary' | 'residential' | 'rail' | 'service' | 'footway';
   isBridge?: boolean;
 }
 
@@ -136,6 +150,34 @@ export interface CityPolygon {
   id: string;
   polygon: NormalizedPoint[];
   holes?: NormalizedPoint[][];
+}
+
+export type CityDetailKind =
+  | 'beach'
+  | 'parking'
+  | 'plaza'
+  | 'pitch'
+  | 'stadium'
+  | 'pier'
+  | 'runway';
+
+export interface CityDetailPolygon {
+  id: string;
+  polygon: NormalizedPoint[];
+  holes?: NormalizedPoint[][];
+  kind: CityDetailKind;
+}
+
+export interface CityDetailLine {
+  id: string;
+  points: NormalizedPoint[];
+  kind: 'track' | 'pier' | 'runway';
+}
+
+export interface CityWall {
+  id: string;
+  points: NormalizedPoint[];
+  kind: 'city_wall' | 'retaining_wall';
 }
 
 export interface CityWaterway {
@@ -152,6 +194,9 @@ export interface CityData {
   water: CityPolygon[];
   waterLines?: CityWaterway[];
   parks: CityPolygon[];
+  details?: CityDetailPolygon[];
+  detailLines?: CityDetailLine[];
+  walls?: CityWall[];
   source: 'osm-overpass' | 'overture-pmtiles' | 'procedural-fallback';
 }
 
@@ -191,6 +236,7 @@ export interface Tier1PreviewResponse {
     base: Tier1PreviewLayer;
     water: Tier1PreviewLayer;
     parks: Tier1PreviewLayer;
+    details?: Tier1PreviewLayer;
     roads: Tier1PreviewLayer;
     buildings: Tier1PreviewLayer;
     markers: Tier1PreviewLayer;

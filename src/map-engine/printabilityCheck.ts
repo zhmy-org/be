@@ -82,6 +82,7 @@ export function analyzePrintability(built: UnifiedBuildResult): PrintabilityRepo
   const nonBridgeLayers = [
     built.baseGeometry,
     built.parksGeometry,
+    built.detailsGeometry,
     built.waterGeometry,
     built.buildingsGeometry,
     built.markersGeometry,

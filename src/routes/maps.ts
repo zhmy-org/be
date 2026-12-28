@@ -600,6 +600,11 @@ export async function registerMapRoutes(
               colorHex: isNat ? '#5a8f54' : material.hex,
             },
             {
+              name: 'Details',
+              geometry: built.detailsGeometry,
+              colorHex: isNat ? '#9ca49b' : material.hex,
+            },
+            {
               name: 'Roads',
               geometry: built.roadsGeometry,
               colorHex: isNat ? '#5e646c' : roadHex,
@@ -667,6 +672,7 @@ export async function registerMapRoutes(
             { name: 'Base', geometry: built.baseGeometry },
             { name: 'Water', geometry: built.waterGeometry },
             { name: 'Parks', geometry: built.parksGeometry },
+            { name: 'Details', geometry: built.detailsGeometry },
             { name: 'Roads', geometry: built.roadsGeometry },
             { name: 'Buildings', geometry: built.buildingsGeometry },
             { name: 'Markers', geometry: built.markersGeometry },

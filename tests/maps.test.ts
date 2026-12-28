@@ -1870,4 +1870,164 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     }
     await app.close();
   });
+
+  it('builds all 8 rich map layers (rails, footways, service, details, piers, walls, 3D roofs) with proper Z hierarchy and 0 manifold defects', () => {
+    const frame = resolveFrameSize('44x44')!;
+    const rect = (x0: number, y0: number, x1: number, y1: number) => [
+      { x: x0, y: y0 },
+      { x: x1, y: y0 },
+      { x: x1, y: y1 },
+      { x: x0, y: y1 },
+    ];
+    const cityData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      water: [{ id: 'w1', polygon: rect(0.45, 0.0, 0.55, 1.0) }],
+      parks: [{ id: 'p1', polygon: rect(0.05, 0.05, 0.2, 0.2) }],
+      roads: [
+        { id: 'r-pri', tier: 'primary', points: [{ x: 0.1, y: 0.3 }, { x: 0.35, y: 0.3 }] },
+        { id: 'r-rail', tier: 'rail', points: [{ x: 0.1, y: 0.36 }, { x: 0.35, y: 0.36 }] },
+        { id: 'r-svc', tier: 'service', points: [{ x: 0.1, y: 0.42 }, { x: 0.35, y: 0.42 }] },
+        { id: 'r-ft', tier: 'footway', points: [{ x: 0.1, y: 0.48 }, { x: 0.35, y: 0.48 }] },
+      ],
+      details: [
+        { id: 'd-beach', kind: 'beach', polygon: rect(0.08, 0.6, 0.16, 0.66) },
+        { id: 'd-park', kind: 'parking', polygon: rect(0.18, 0.6, 0.26, 0.66) },
+        { id: 'd-plaza', kind: 'plaza', polygon: rect(0.28, 0.6, 0.36, 0.66) },
+        { id: 'd-pitch', kind: 'pitch', polygon: rect(0.08, 0.72, 0.16, 0.78) },
+        { id: 'd-runway', kind: 'runway', polygon: rect(0.18, 0.72, 0.26, 0.78) },
+        { id: 'd-stadium', kind: 'stadium', polygon: rect(0.28, 0.72, 0.36, 0.78) },
+        // Pier extending directly into the water cutout — must stay grounded to Z=0!
+        { id: 'd-pier', kind: 'pier', polygon: rect(0.43, 0.48, 0.52, 0.52) },
+      ],
+      detailLines: [
+        { id: 'dl-track', kind: 'track', points: [{ x: 0.6, y: 0.72 }, { x: 0.78, y: 0.72 }] },
+      ],
+      walls: [
+        { id: 'cw1', kind: 'city_wall', points: [{ x: 0.6, y: 0.3 }, { x: 0.85, y: 0.3 }] },
+      ],
+      buildings: [
+        { id: 'b-flat', heightMeters: 15, polygon: rect(0.62, 0.42, 0.67, 0.47) },
+        { id: 'b-dome', heightMeters: 15, roofShape: 'dome', polygon: rect(0.7, 0.42, 0.75, 0.47) },
+        { id: 'b-pyr', heightMeters: 15, roofShape: 'pyramidal', polygon: rect(0.78, 0.42, 0.83, 0.47) },
+        { id: 'b-gab', heightMeters: 15, roofShape: 'gabled', polygon: rect(0.62, 0.52, 0.7, 0.56) },
+        { id: 'b-man', heightMeters: 15, roofShape: 'mansard', polygon: rect(0.74, 0.52, 0.81, 0.58) },
+      ],
+      source: 'overture-pmtiles',
+    };
+
+    const built = buildUnifiedMapMeshes(
+      null,
+      cityData,
+      frame,
+      {
+        mode: 'city',
+        frameSizeId: '44x44',
+        woodFinishId: 'oak',
+        reliefMaterialId: 'pla-ivory',
+        baseThicknessMm: 1.8,
+        maxReliefHeightMm: 14,
+        exaggeration: 1.4,
+        smoothing: 1,
+        resolution: 48,
+        contourLayers: 8,
+        buildingScale: 1.0,
+        plaqueTitle: 'All Layers Test',
+        plaqueSubtitle: '',
+        layers: {
+          elevation: false,
+          water: true,
+          greenery: true,
+          roads: true,
+          buildings: true,
+        },
+        colorStyle: 'natural',
+        waterCutout: true,
+      },
+      SAMPLE_MAP_PAYLOAD.bounds,
+      false
+    );
+
+    const maxZInBox = (geom: THREE.BufferGeometry, yNormMin: number, yNormMax: number, xNormMin = 0, xNormMax = 1) => {
+      const pos = geom.getAttribute('position');
+      let maxZ = -Infinity;
+      for (let i = 0; i < pos.count; i++) {
+        const nx = pos.getX(i) / frame.innerWidthMm + 0.5;
+        const ny = 0.5 - pos.getY(i) / frame.innerHeightMm;
+        if (nx >= xNormMin && nx <= xNormMax && ny >= yNormMin && ny <= yNormMax) {
+          const z = pos.getZ(i);
+          if (z > maxZ) maxZ = z;
+        }
+      }
+      return maxZ;
+    };
+
+    try {
+      expect(built.detailsGeometry.getAttribute('position').count).toBeGreaterThan(0);
+      expect(built.detailsGeometry.getAttribute('color')).toBeDefined();
+      expect(built.roadsGeometry.getAttribute('color')).toBeDefined();
+      expect(built.buildingsGeometry.getAttribute('color')).toBeDefined();
+
+      // Printability: pier over water cutout grounded to Z=0 -> zero non-bridge overhangs!
+      const report = analyzePrintability(built);
+      expect(report.minZMm).toBe(0);
+      expect(report.nonBridgeOverhangTriangles).toBe(0);
+      expect(report.isSupportFreeNonBridge).toBe(true);
+
+      // Z-height hierarchy check on buildings/roofs
+      const flatZ = maxZInBox(built.buildingsGeometry, 0.41, 0.48, 0.61, 0.68);
+      const domeZ = maxZInBox(built.buildingsGeometry, 0.41, 0.48, 0.69, 0.76);
+      const pyrZ = maxZInBox(built.buildingsGeometry, 0.41, 0.48, 0.77, 0.84);
+      expect(domeZ).toBeGreaterThan(flatZ + 0.5);
+      expect(pyrZ).toBeGreaterThan(flatZ + 0.5);
+
+      // Z-height hierarchy check on roads & fortress walls
+      const wallZ = maxZInBox(built.buildingsGeometry, 0.28, 0.32, 0.58, 0.87);
+      const priZ = maxZInBox(built.roadsGeometry, 0.28, 0.32, 0.08, 0.37);
+      const railZ = maxZInBox(built.roadsGeometry, 0.34, 0.38, 0.08, 0.37);
+      const svcZ = maxZInBox(built.roadsGeometry, 0.4, 0.44, 0.08, 0.37);
+      const ftZ = maxZInBox(built.roadsGeometry, 0.46, 0.5, 0.08, 0.37);
+      expect(wallZ).toBeGreaterThan(priZ);
+      expect(priZ).toBeGreaterThan(railZ);
+      expect(railZ).toBeGreaterThan(svcZ);
+      expect(svcZ).toBeGreaterThan(ftZ);
+
+      // Z-height hierarchy check on details
+      const beachZ = maxZInBox(built.detailsGeometry, 0.59, 0.67, 0.07, 0.17);
+      const parkZ = maxZInBox(built.detailsGeometry, 0.59, 0.67, 0.17, 0.27);
+      const plazaZ = maxZInBox(built.detailsGeometry, 0.59, 0.67, 0.27, 0.37);
+      const pitchZ = maxZInBox(built.detailsGeometry, 0.71, 0.79, 0.07, 0.17);
+      const stadiumZ = maxZInBox(built.detailsGeometry, 0.71, 0.79, 0.27, 0.37);
+      expect(stadiumZ).toBeGreaterThan(pitchZ);
+      expect(pitchZ).toBeGreaterThan(plazaZ);
+      expect(plazaZ).toBeGreaterThan(parkZ);
+      expect(parkZ).toBeGreaterThan(beachZ);
+
+      // 2x2 tile split must keep 0 open / 0 non-manifold / 0 reversed on every layer including Details
+      const tiles = splitNamedPartsIntoTiles(
+        [
+          { name: 'Base', geometry: built.baseGeometry },
+          { name: 'Details', geometry: built.detailsGeometry },
+          { name: 'Roads', geometry: built.roadsGeometry },
+          { name: 'Buildings', geometry: built.buildingsGeometry },
+        ],
+        frame
+      );
+      try {
+        expect(tiles).toHaveLength(4);
+        for (const tile of tiles) {
+          for (const tp of tile.parts) {
+            expect(countGeometryManifoldDefects(tp.geometry), `c${tile.col + 1}-r${tile.row + 1} ${tp.name}`).toEqual({
+              open: 0,
+              nonManifold: 0,
+              reversedPairs: 0,
+            });
+          }
+        }
+      } finally {
+        for (const t of tiles) for (const p of t.parts) p.geometry.dispose();
+      }
+    } finally {
+      built.allExportGeometries.forEach((g) => g.dispose());
+    }
+  });
 });

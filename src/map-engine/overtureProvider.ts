@@ -5,10 +5,14 @@ import { PMTiles } from 'pmtiles';
 import { TtlCache } from './cache.js';
 import { fetchMapFeatures } from './overpass.js';
 import type {
+  BuildingRoofShape,
   CityBuilding,
   CityData,
+  CityDetailLine,
+  CityDetailPolygon,
   CityPolygon,
   CityRoad,
+  CityWall,
   CityWaterway,
   GeoBounds,
   NormalizedPoint,
@@ -18,7 +22,9 @@ export const OVERTURE_RELEASE = '2026-12-16.0';
 const DEFAULT_BASE_URL = `https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/${OVERTURE_RELEASE}`;
 
 const MAX_BUILDINGS = 14000;
-const MAX_ROADS = 8000;
+const MAX_ROADS = 12000;
+const MAX_DETAILS = 2500;
+const MAX_WALLS = 1200;
 const MAX_TILES_PER_THEME = 16;
 
 const overtureCache = new TtlCache<CityData>(30 * 60 * 1000, 32);
@@ -317,6 +323,25 @@ function hashBuildingFallbackHeight(id: string): number {
   return 6.0 + t * 4.5;
 }
 
+const VALID_ROOF_SHAPES = new Set<BuildingRoofShape>([
+  'gabled',
+  'hipped',
+  'half_hipped',
+  'pyramidal',
+  'dome',
+  'mansard',
+  'round',
+  'onion',
+  'conical',
+  'saltbox',
+]);
+
+function normalizeRoofShape(raw: unknown): BuildingRoofShape | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const k = raw.toLowerCase().trim() as BuildingRoofShape;
+  return VALID_ROOF_SHAPES.has(k) ? k : undefined;
+}
+
 function parseRoadTier(cls: string): CityRoad['tier'] | null {
   switch (cls) {
     case 'motorway':
@@ -332,16 +357,27 @@ function parseRoadTier(cls: string): CityRoad['tier'] | null {
     case 'living_street':
     case 'pedestrian':
       return 'residential';
+    case 'service':
+      return 'service';
+    case 'footway':
+    case 'cycleway':
+    case 'path':
+    case 'steps':
+    case 'track':
+      return 'footway';
     default:
       return null;
   }
 }
 
 const ROAD_TIER_RANK: Record<CityRoad['tier'], number> = {
-  motorway: 4,
-  primary: 3,
-  secondary: 2,
-  residential: 1,
+  motorway: 7,
+  primary: 6,
+  secondary: 5,
+  rail: 4,
+  residential: 3,
+  service: 2,
+  footway: 1,
 };
 
 const GREEN_CLASSES = new Set([
@@ -353,7 +389,6 @@ const GREEN_CLASSES = new Set([
   'forest',
   'wood',
   'recreation_ground',
-  'pitch',
   'playground',
   'nature_reserve',
   'orchard',
@@ -446,6 +481,9 @@ export async function fetchOvertureMapFeatures(
     const water: CityPolygon[] = [];
     const waterLines: CityWaterway[] = [];
     const parks: CityPolygon[] = [];
+    const details: CityDetailPolygon[] = [];
+    const detailLines: CityDetailLine[] = [];
+    const walls: CityWall[] = [];
 
     // 1. Collect ALL buildings & building parts across every tile (no West->East early cutoff)
     for (const { t, vt } of bldgTilesRes) {
@@ -518,12 +556,14 @@ export async function fetchOvertureMapFeatures(
                 )
               )
               .filter((hr) => hr.length >= 3);
+            const roofShape = normalizeRoofShape(p.roof_shape);
             rawBuildings.push({
               building: {
                 id: `ov-${fid}-${pi}`,
                 polygon: clippedOuter,
                 holes: holes.length > 0 ? holes : undefined,
                 heightMeters,
+                roofShape,
               },
               area: polygonAbsArea(clippedOuter),
             });
@@ -560,10 +600,11 @@ export async function fetchOvertureMapFeatures(
         let tier: CityRoad['tier'] | null = null;
         if (subtype === 'road') {
           tier = parseRoadTier(cls);
-          if (!tier && cls === 'service' && isBridge) tier = 'residential';
-          if (tier === 'residential' && !options.includeMinorRoads && !isBridge) continue;
-        } else if (subtype === 'rail' && isBridge) {
-          tier = 'secondary';
+          if ((tier === 'residential' || tier === 'service' || tier === 'footway') && !options.includeMinorRoads && !isBridge) {
+            continue;
+          }
+        } else if (subtype === 'rail') {
+          tier = 'rail';
         }
         if (!tier) continue;
 
@@ -584,6 +625,13 @@ export async function fetchOvertureMapFeatures(
             });
             const clippedLines = clipPolylineToBox(normPts, 0, 1, 0, 1);
             for (const cPts of clippedLines) {
+              if (tier === 'footway') {
+                let normLen = 0;
+                for (let k = 0; k < cPts.length - 1; k++) {
+                  normLen += Math.hypot(cPts[k + 1].x - cPts[k].x, cPts[k + 1].y - cPts[k].y);
+                }
+                if (normLen < 0.004) continue;
+              }
               rawRoads.push({
                 id: `ov-r-${fid}-${li}-${partCounter++}`,
                 points: cPts,
@@ -688,11 +736,47 @@ export async function fetchOvertureMapFeatures(
       if (landUseLyr) {
         for (let i = 0; i < landUseLyr.length; i++) {
           const f = landUseLyr.feature(i);
-          if (f.type !== 3) continue;
           const p = f.properties;
           const subtype = typeof p.subtype === 'string' ? p.subtype : '';
           const cls = typeof p.class === 'string' ? p.class : '';
-          if (subtype !== 'park' && !GREEN_CLASSES.has(cls)) continue;
+
+          if (f.type === 2 && cls === 'track' && detailLines.length < MAX_DETAILS) {
+            const lines = f.loadGeometry();
+            for (let li = 0; li < lines.length; li++) {
+              const tileSubLines = clipPolylineToBox(lines[li], 0, f.extent, 0, f.extent);
+              for (const subTile of tileSubLines) {
+                const normPts = subTile.map((pt) => {
+                  const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                  return toNormalized(lon, lat, bounds);
+                });
+                for (const cPts of clipPolylineToBox(normPts, 0, 1, 0, 1)) {
+                  if (detailLines.length < MAX_DETAILS) {
+                    detailLines.push({
+                      id: `ov-dl-tr-${t.x}-${t.y}-${i}-${li}`,
+                      points: cPts,
+                      kind: 'track',
+                    });
+                  }
+                }
+              }
+            }
+            continue;
+          }
+
+          if (f.type !== 3) continue;
+
+          const detailKind: CityDetailPolygon['kind'] | null =
+            cls === 'pitch'
+              ? 'pitch'
+              : cls === 'stadium'
+                ? 'stadium'
+                : cls === 'plaza' || (subtype === 'pedestrian' && cls === 'pedestrian')
+                  ? 'plaza'
+                  : cls === 'marina'
+                    ? 'pier'
+                    : null;
+
+          if (!detailKind && subtype !== 'park' && !GREEN_CLASSES.has(cls)) continue;
           const polys = classifyRings(f.loadGeometry());
           for (let pi = 0; pi < polys.length; pi++) {
             const rings = polys[pi];
@@ -706,10 +790,51 @@ export async function fetchOvertureMapFeatures(
             if (outer.length < 3 || !ringInBounds(outer)) continue;
             const clippedOuter = clipPolygonToUnitBox(outer);
             if (clippedOuter.length < 3) continue;
-            parks.push({
-              id: `ov-p-${t.x}-${t.y}-${i}-${pi}`,
-              polygon: clippedOuter,
-            });
+            if (detailKind) {
+              if (details.length < MAX_DETAILS) {
+                details.push({
+                  id: `ov-d-${detailKind}-${t.x}-${t.y}-${i}-${pi}`,
+                  polygon: clippedOuter,
+                  kind: detailKind,
+                });
+              }
+            } else {
+              parks.push({
+                id: `ov-p-${t.x}-${t.y}-${i}-${pi}`,
+                polygon: clippedOuter,
+              });
+            }
+          }
+        }
+      }
+
+      const landLyr = vt.layers.land;
+      if (landLyr) {
+        for (let i = 0; i < landLyr.length; i++) {
+          const f = landLyr.feature(i);
+          if (f.type !== 3) continue;
+          const subtype = typeof f.properties.subtype === 'string' ? f.properties.subtype : '';
+          const cls = typeof f.properties.class === 'string' ? f.properties.class : '';
+          if (subtype !== 'sand' && cls !== 'beach' && cls !== 'sand') continue;
+          const polys = classifyRings(f.loadGeometry());
+          for (let pi = 0; pi < polys.length; pi++) {
+            const rings = polys[pi];
+            if (rings.length === 0) continue;
+            const outer = stripClosingPoint(
+              rings[0].map((pt) => {
+                const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                return toNormalized(lon, lat, bounds);
+              })
+            );
+            if (outer.length < 3 || !ringInBounds(outer)) continue;
+            const clippedOuter = clipPolygonToUnitBox(outer);
+            if (clippedOuter.length >= 3 && details.length < MAX_DETAILS) {
+              details.push({
+                id: `ov-d-beach-${t.x}-${t.y}-${i}-${pi}`,
+                polygon: clippedOuter,
+                kind: 'beach',
+              });
+            }
           }
         }
       }
@@ -746,9 +871,87 @@ export async function fetchOvertureMapFeatures(
       if (infraLyr) {
         for (let i = 0; i < infraLyr.length; i++) {
           const f = infraLyr.feature(i);
-          if (f.type !== 3) continue;
+          const subtype = typeof f.properties.subtype === 'string' ? f.properties.subtype : '';
           const cls = typeof f.properties.class === 'string' ? f.properties.class : '';
-          if (cls !== 'bridge') continue;
+
+          if (f.type === 2) {
+            if (subtype === 'barrier' && (cls === 'city_wall' || cls === 'retaining_wall')) {
+              if (walls.length < MAX_WALLS) {
+                const lines = f.loadGeometry();
+                for (let li = 0; li < lines.length; li++) {
+                  for (const subTile of clipPolylineToBox(lines[li], 0, f.extent, 0, f.extent)) {
+                    const normPts = subTile.map((pt) => {
+                      const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                      return toNormalized(lon, lat, bounds);
+                    });
+                    for (const cPts of clipPolylineToBox(normPts, 0, 1, 0, 1)) {
+                      if (walls.length < MAX_WALLS) {
+                        walls.push({
+                          id: `ov-wl-${cls}-${t.x}-${t.y}-${i}-${li}`,
+                          points: cPts,
+                          kind: cls,
+                        });
+                      }
+                    }
+                  }
+                }
+              }
+            } else if (
+              subtype === 'pier' ||
+              cls === 'pier' ||
+              cls === 'breakwater' ||
+              cls === 'dam' ||
+              cls === 'quay' ||
+              cls === 'runway' ||
+              cls === 'taxiway'
+            ) {
+              const dlKind: CityDetailLine['kind'] =
+                cls === 'runway' || cls === 'taxiway' ? 'runway' : 'pier';
+              if (detailLines.length < MAX_DETAILS) {
+                const lines = f.loadGeometry();
+                for (let li = 0; li < lines.length; li++) {
+                  for (const subTile of clipPolylineToBox(lines[li], 0, f.extent, 0, f.extent)) {
+                    const normPts = subTile.map((pt) => {
+                      const { lon, lat } = tileCoordToLonLat(t.z, t.x, t.y, pt.x, pt.y, f.extent);
+                      return toNormalized(lon, lat, bounds);
+                    });
+                    for (const cPts of clipPolylineToBox(normPts, 0, 1, 0, 1)) {
+                      if (detailLines.length < MAX_DETAILS) {
+                        detailLines.push({
+                          id: `ov-dl-${dlKind}-${t.x}-${t.y}-${i}-${li}`,
+                          points: cPts,
+                          kind: dlKind,
+                        });
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            continue;
+          }
+
+          if (f.type !== 3) continue;
+
+          const detailKind: CityDetailPolygon['kind'] | null =
+            cls === 'bridge'
+              ? null
+              : subtype === 'transit' && cls === 'parking'
+                ? 'parking'
+                : subtype === 'pier' ||
+                    cls === 'pier' ||
+                    cls === 'breakwater' ||
+                    cls === 'dam' ||
+                    cls === 'quay'
+                  ? 'pier'
+                  : subtype === 'airport' ||
+                      cls === 'runway' ||
+                      cls === 'taxiway' ||
+                      cls === 'apron'
+                    ? 'runway'
+                    : null;
+
+          if (cls !== 'bridge' && !detailKind) continue;
           const polys = classifyRings(f.loadGeometry());
           for (let pi = 0; pi < polys.length; pi++) {
             const rings = polys[pi];
@@ -762,10 +965,18 @@ export async function fetchOvertureMapFeatures(
             if (outer.length < 3 || !ringInBounds(outer)) continue;
             const clippedOuter = clipPolygonToUnitBox(outer);
             if (clippedOuter.length < 3) continue;
-            bridges.push({
-              id: `ov-br-${t.x}-${t.y}-${i}-${pi}`,
-              polygon: clippedOuter,
-            });
+            if (cls === 'bridge') {
+              bridges.push({
+                id: `ov-br-${t.x}-${t.y}-${i}-${pi}`,
+                polygon: clippedOuter,
+              });
+            } else if (detailKind && details.length < MAX_DETAILS) {
+              details.push({
+                id: `ov-d-${detailKind}-${t.x}-${t.y}-${i}-${pi}`,
+                polygon: clippedOuter,
+                kind: detailKind,
+              });
+            }
           }
         }
       }
@@ -779,6 +990,9 @@ export async function fetchOvertureMapFeatures(
       water,
       waterLines: waterLines.length > 0 ? waterLines : undefined,
       parks,
+      details: details.length > 0 ? details : undefined,
+      detailLines: detailLines.length > 0 ? detailLines : undefined,
+      walls: walls.length > 0 ? walls : undefined,
       source: 'overture-pmtiles',
     };
     overtureCache.set(cacheKey, result);
