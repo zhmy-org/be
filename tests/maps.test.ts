@@ -17,6 +17,7 @@ import {
   buildUnifiedMapMeshes,
 } from '../src/map-engine/meshBuilder.js';
 import { analyzePrintability } from '../src/map-engine/printabilityCheck.js';
+import { mergeOvertureAndOsm } from '../src/map-engine/hybridProvider.js';
 import { assembleMultipolygonRings, buildOverpassQuery } from '../src/map-engine/overpass.js';
 import {
   clipPolygonToUnitBox,
@@ -1336,6 +1337,14 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     });
     expect(overtureRes.statusCode).toBe(200);
 
+    const hybridRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, mapProvider: 'hybrid' },
+    });
+    expect(hybridRes.statusCode).toBe(200);
+
     await app.close();
   });
 
@@ -1893,6 +1902,10 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       bounds: SAMPLE_MAP_PAYLOAD.bounds,
       water: [{ id: 'w1', polygon: rect(0.45, 0.0, 0.55, 1.0) }],
       parks: [{ id: 'p1', polygon: rect(0.05, 0.05, 0.2, 0.2) }],
+      greeneryLines: [
+        { id: 'gl-tree', kind: 'tree_row', points: [{ x: 0.22, y: 0.08 }, { x: 0.36, y: 0.08 }] },
+        { id: 'gl-hedge', kind: 'hedge', points: [{ x: 0.22, y: 0.14 }, { x: 0.36, y: 0.14 }] },
+      ],
       roads: [
         { id: 'r-pri', tier: 'primary', points: [{ x: 0.1, y: 0.3 }, { x: 0.35, y: 0.3 }] },
         { id: 'r-rail', tier: 'rail', points: [{ x: 0.1, y: 0.36 }, { x: 0.35, y: 0.36 }] },
@@ -1901,6 +1914,9 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       ],
       details: [
         { id: 'd-beach', kind: 'beach', polygon: rect(0.08, 0.6, 0.16, 0.66) },
+        { id: 'd-pool', kind: 'pool', polygon: rect(0.08, 0.82, 0.15, 0.88) },
+        { id: 'd-cem', kind: 'cemetery', polygon: rect(0.18, 0.82, 0.26, 0.88) },
+        { id: 'd-plat', kind: 'platform', polygon: rect(0.28, 0.82, 0.36, 0.88) },
         { id: 'd-park', kind: 'parking', polygon: rect(0.18, 0.6, 0.26, 0.66) },
         { id: 'd-plaza', kind: 'plaza', polygon: rect(0.28, 0.6, 0.36, 0.66) },
         { id: 'd-pitch', kind: 'pitch', polygon: rect(0.08, 0.72, 0.16, 0.78) },
@@ -1914,6 +1930,8 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       ],
       walls: [
         { id: 'cw1', kind: 'city_wall', points: [{ x: 0.6, y: 0.3 }, { x: 0.85, y: 0.3 }] },
+        { id: 'cl1', kind: 'cliff', points: [{ x: 0.6, y: 0.2 }, { x: 0.85, y: 0.2 }] },
+        { id: 'w1', kind: 'wall', points: [{ x: 0.6, y: 0.25 }, { x: 0.85, y: 0.25 }] },
       ],
       buildings: [
         { id: 'b-flat', heightMeters: 15, polygon: rect(0.62, 0.42, 0.67, 0.47) },
@@ -2039,5 +2057,52 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     } finally {
       built.allExportGeometries.forEach((g) => g.dispose());
     }
+  });
+
+  it('merges Overture and OSM in hybrid mode by enriching roofShape and appending missing features without duplicating', () => {
+    const rect = (x0: number, y0: number, x1: number, y1: number) => [
+      { x: x0, y: y0 },
+      { x: x1, y: y0 },
+      { x: x1, y: y1 },
+      { x: x0, y: y1 },
+    ];
+    const overture: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      buildings: [{ id: 'ov-b1', heightMeters: 14, polygon: rect(0.2, 0.2, 0.26, 0.26) }],
+      roads: [{ id: 'ov-r1', tier: 'primary', points: [{ x: 0.1, y: 0.5 }, { x: 0.4, y: 0.5 }] }],
+      water: [],
+      parks: [],
+      source: 'overture-pmtiles',
+    };
+    const osm: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      buildings: [
+        { id: 'osm-b1', heightMeters: 14, roofShape: 'dome', polygon: rect(0.201, 0.201, 0.259, 0.259) },
+        { id: 'osm-b2', heightMeters: 10, polygon: rect(0.7, 0.7, 0.75, 0.75) },
+      ],
+      roads: [
+        { id: 'osm-r1', tier: 'primary', points: [{ x: 0.1, y: 0.5005 }, { x: 0.4, y: 0.5005 }] },
+        { id: 'osm-r2', tier: 'footway', points: [{ x: 0.6, y: 0.2 }, { x: 0.85, y: 0.2 }] },
+      ],
+      water: [],
+      parks: [],
+      greeneryLines: [{ id: 'osm-tr1', kind: 'tree_row', points: [{ x: 0.1, y: 0.8 }, { x: 0.3, y: 0.8 }] }],
+      details: [
+        { id: 'osm-pool', kind: 'pool', polygon: rect(0.4, 0.7, 0.45, 0.75) },
+        { id: 'osm-cem', kind: 'cemetery', polygon: rect(0.5, 0.7, 0.58, 0.78) },
+      ],
+      walls: [{ id: 'osm-cliff', kind: 'cliff', points: [{ x: 0.1, y: 0.9 }, { x: 0.4, y: 0.9 }] }],
+      source: 'osm-overpass',
+    };
+
+    const merged = mergeOvertureAndOsm(overture, osm);
+    expect(merged.source).toBe('overture-osm-hybrid');
+    expect(merged.buildings).toHaveLength(2);
+    expect(merged.buildings[0].roofShape).toBe('dome');
+    expect(merged.roads).toHaveLength(2);
+    expect(merged.roads.some((r) => r.id === 'osm-r2')).toBe(true);
+    expect(merged.greeneryLines).toHaveLength(1);
+    expect(merged.details).toHaveLength(2);
+    expect(merged.walls).toHaveLength(1);
   });
 });

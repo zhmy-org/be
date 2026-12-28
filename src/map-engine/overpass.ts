@@ -5,6 +5,7 @@ import type {
   CityData,
   CityDetailLine,
   CityDetailPolygon,
+  CityGreeneryLine,
   CityPolygon,
   CityRoad,
   CityWall,
@@ -61,6 +62,8 @@ export interface FeatureFetchOptions {
   includeBuildings?: boolean;
   includeMinorRoads?: boolean;
   offlineFallbackOnly?: boolean;
+  timeoutMs?: number;
+  skipSlowFallback?: boolean;
 }
 
 const ROAD_HIGHWAYS = new Set([
@@ -112,9 +115,12 @@ function isRailTag(tags: Record<string, string>): boolean {
 }
 
 function classifyDetailPolygon(tags: Record<string, string>): CityDetailPolygon['kind'] | null {
+  if (tags.leisure === 'swimming_pool' || tags.amenity === 'fountain') return 'pool';
+  if (tags.landuse === 'cemetery') return 'cemetery';
   if (tags.amenity === 'parking') return 'parking';
   if (tags.leisure === 'pitch') return 'pitch';
   if (tags.leisure === 'stadium') return 'stadium';
+  if (tags.public_transport === 'platform' || tags.railway === 'platform') return 'platform';
   if (tags.leisure === 'marina') return 'pier';
   if (tags.man_made === 'pier' || tags.man_made === 'breakwater' || tags.man_made === 'quay' || tags.man_made === 'dam') {
     return 'pier';
@@ -139,6 +145,14 @@ function classifyWallLine(tags: Record<string, string>): CityWall['kind'] | null
     return 'city_wall';
   }
   if (tags.barrier === 'retaining_wall') return 'retaining_wall';
+  if (tags.barrier === 'wall') return 'wall';
+  if (tags.natural === 'cliff') return 'cliff';
+  return null;
+}
+
+function classifyGreeneryLine(tags: Record<string, string>): CityGreeneryLine['kind'] | null {
+  if (tags.natural === 'tree_row') return 'tree_row';
+  if (tags.barrier === 'hedge') return 'hedge';
   return null;
 }
 
@@ -670,6 +684,7 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
     const water: CityPolygon[] = [];
     const waterLines: CityWaterway[] = [];
     const parks: CityPolygon[] = [];
+    const greeneryLines: CityGreeneryLine[] = [];
     const details: CityDetailPolygon[] = [];
     const detailLines: CityDetailLine[] = [];
     const walls: CityWall[] = [];
@@ -779,6 +794,15 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
                   walls.push({ id: `wl-${el.id}`, points: pts, kind: wallKind });
                 }
               }
+            } else {
+              const greenLineKind = classifyGreeneryLine(tags);
+              if (greenLineKind && greeneryLines.length < 1500) {
+                for (const pts of clipPolylineToUnitSquare(rawPts)) {
+                  if (greeneryLines.length < 1500) {
+                    greeneryLines.push({ id: `gl-${el.id}`, points: pts, kind: greenLineKind });
+                  }
+                }
+              }
             }
           }
         }
@@ -861,6 +885,7 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
         water,
         waterLines,
         parks,
+        greeneryLines: greeneryLines.length > 0 ? greeneryLines : undefined,
         details: details.length > 0 ? details : undefined,
         detailLines: detailLines.length > 0 ? detailLines : undefined,
         walls: walls.length > 0 ? walls : undefined,
@@ -887,15 +912,17 @@ export function buildOverpassQuery(
   way["highway"~"${highwayRegex}"](${bbox});
   way["railway"~"^(rail|tram|light_rail)$"](${bbox});
   way["man_made"~"^(bridge|pier|breakwater|quay|dam)$"](${bbox});
-  way["natural"~"^(water|wood|scrub|grassland|beach|sand)$"](${bbox});
+  way["natural"~"^(water|wood|scrub|grassland|beach|sand|cliff|tree_row)$"](${bbox});
   way["waterway"~"^(river|canal|stream|riverbank)$"](${bbox});
-  way["leisure"~"^(park|garden|pitch|stadium|track|marina|nature_reserve)$"](${bbox});
-  way["amenity"="parking"](${bbox});
+  way["leisure"~"^(park|garden|pitch|stadium|track|marina|swimming_pool|nature_reserve)$"](${bbox});
+  way["amenity"~"^(parking|fountain)$"](${bbox});
   way["aeroway"~"^(runway|taxiway|apron)$"](${bbox});
-  way["barrier"~"^(city_wall|retaining_wall)$"](${bbox});
+  way["barrier"~"^(city_wall|retaining_wall|wall|hedge)$"](${bbox});
+  way["public_transport"="platform"](${bbox});
+  way["railway"="platform"](${bbox});
   way["historic"~"^(citywalls|fort)$"](${bbox});
   way["place"="square"](${bbox});
-  way["landuse"~"^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|vineyard|reservoir|basin)$"](${bbox});`
+  way["landuse"~"^(grass|forest|meadow|recreation_ground|village_green|orchard|allotments|vineyard|reservoir|basin|cemetery)$"](${bbox});`
     : `  way["highway"~"${highwayRegex}"](${bbox});
   way["railway"~"^(rail|tram|light_rail)$"](${bbox});
   way["man_made"="bridge"](${bbox});
@@ -963,9 +990,10 @@ export async function fetchMapFeatures(
 
   const allowedHighways = includeMinorRoads ? ROAD_HIGHWAYS : MAJOR_HIGHWAYS;
 
+  const reqTimeoutMs = options.timeoutMs ?? 14000;
   for (const endpoint of OVERPASS_ENDPOINTS) {
     const controller = new AbortController();
-    const timeout = globalThis.setTimeout(() => controller.abort(), 14000);
+    const timeout = globalThis.setTimeout(() => controller.abort(), reqTimeoutMs);
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
@@ -990,6 +1018,7 @@ export async function fetchMapFeatures(
       const water: CityPolygon[] = [];
       const waterLines: CityWaterway[] = [];
       const parks: CityPolygon[] = [];
+      const greeneryLines: CityGreeneryLine[] = [];
       const details: CityDetailPolygon[] = [];
       const detailLines: CityDetailLine[] = [];
       const walls: CityWall[] = [];
@@ -1154,6 +1183,15 @@ export async function fetchMapFeatures(
                     walls.push({ id: `wl-${el.id}`, points: pts, kind: wallKind });
                   }
                 }
+              } else {
+                const greenLineKind = classifyGreeneryLine(tags);
+                if (greenLineKind && greeneryLines.length < 1500) {
+                  for (const pts of clipPolylineToUnitSquare(rawPts)) {
+                    if (greeneryLines.length < 1500) {
+                      greeneryLines.push({ id: `gl-${el.id}`, points: pts, kind: greenLineKind });
+                    }
+                  }
+                }
               }
             }
           }
@@ -1176,6 +1214,7 @@ export async function fetchMapFeatures(
           water,
           waterLines,
           parks,
+          greeneryLines: greeneryLines.length > 0 ? greeneryLines : undefined,
           details: details.length > 0 ? details : undefined,
           detailLines: detailLines.length > 0 ? detailLines : undefined,
           walls: walls.length > 0 ? walls : undefined,
@@ -1189,7 +1228,7 @@ export async function fetchMapFeatures(
     }
   }
 
-  if (includeBuildings) {
+  if (includeBuildings && !options.skipSlowFallback) {
     const osmFallback = await fetchFromOsmMapApi(bounds);
     if (osmFallback) {
       cityCache.set(cacheKey, osmFallback);
@@ -1206,6 +1245,6 @@ export async function fetchMapFeatures(
     water: [],
     waterLines: [],
     parks: [],
-    source: 'osm-overpass',
+    source: options.skipSlowFallback ? 'procedural-fallback' : 'osm-overpass',
   };
 }

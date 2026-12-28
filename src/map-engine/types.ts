@@ -1,5 +1,5 @@
 export type MapMode = 'terrain' | 'city';
-export type MapProvider = 'overpass' | 'overture';
+export type MapProvider = 'hybrid' | 'overpass' | 'overture';
 export type ColorStyle = 'material' | 'natural';
 export type FilamentColorCount = 1 | 2 | 3 | 4;
 export type MarkerIconId = 'pin' | 'home' | 'heart' | 'star' | 'flag' | 'anchor';
@@ -155,9 +155,12 @@ export interface CityPolygon {
 
 export type CityDetailKind =
   | 'beach'
+  | 'pool'
+  | 'cemetery'
   | 'parking'
   | 'plaza'
   | 'pitch'
+  | 'platform'
   | 'stadium'
   | 'pier'
   | 'runway';
@@ -178,7 +181,13 @@ export interface CityDetailLine {
 export interface CityWall {
   id: string;
   points: NormalizedPoint[];
-  kind: 'city_wall' | 'retaining_wall';
+  kind: 'city_wall' | 'retaining_wall' | 'wall' | 'cliff';
+}
+
+export interface CityGreeneryLine {
+  id: string;
+  points: NormalizedPoint[];
+  kind: 'tree_row' | 'hedge';
 }
 
 export interface CityWaterway {
@@ -195,10 +204,11 @@ export interface CityData {
   water: CityPolygon[];
   waterLines?: CityWaterway[];
   parks: CityPolygon[];
+  greeneryLines?: CityGreeneryLine[];
   details?: CityDetailPolygon[];
   detailLines?: CityDetailLine[];
   walls?: CityWall[];
-  source: 'osm-overpass' | 'overture-pmtiles' | 'procedural-fallback';
+  source: 'osm-overpass' | 'overture-pmtiles' | 'overture-osm-hybrid' | 'procedural-fallback';
 }
 
 /**

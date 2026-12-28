@@ -175,9 +175,12 @@ function mergeColoredGeometries(
 
 const DETAIL_HEIGHT_MM: Record<CityDetailKind, number> = {
   beach: 0.25,
+  pool: 0.3,
+  cemetery: 0.32,
   parking: 0.4,
   plaza: 0.45,
   pitch: 0.55,
+  platform: 0.6,
   runway: 0.65,
   pier: 0.75,
   stadium: 0.95,
@@ -185,9 +188,12 @@ const DETAIL_HEIGHT_MM: Record<CityDetailKind, number> = {
 
 const DETAIL_COLOR_HEX: Record<CityDetailKind, string> = {
   beach: '#dfd0a8',
+  pool: '#3db8e8',
+  cemetery: '#8fa38b',
   parking: '#8d939b',
   plaza: '#cfc7b8',
   pitch: '#6fa856',
+  platform: '#a5aab2',
   runway: '#696f77',
   pier: '#a8987e',
   stadium: '#b8865c',
@@ -1832,6 +1838,25 @@ function buildUnifiedInternal(
       const g = createPolygonPrism(p.polygon, widthMm, heightMm, zBottom, depth);
       if (g) parkParts.push(g);
     }
+    const greenLineBotZ = openShell
+      ? undefined
+      : multiPartMode
+        ? (nx: number, ny: number) => Math.max(0.3, sampleZ(nx, ny) - 0.5)
+        : () => 0;
+    for (const gl of cityData.greeneryLines ?? []) {
+      const resolved = hasCutout ? resolveRoadOverWater(gl.points, 0.003) : gl.points;
+      const g = createSlopedRoadRibbon(
+        resolved,
+        widthMm,
+        heightMm,
+        0.9,
+        sampleZ,
+        0.85,
+        0.5,
+        greenLineBotZ
+      );
+      if (g) parkParts.push(g);
+    }
   }
   const parksGeometry = mergeNonIndexedGeometries(parkParts);
   parkParts.forEach((g) => g.dispose());
@@ -2351,15 +2376,30 @@ function buildUnifiedInternal(
       }
     }
 
-    // Historic fortress walls & retaining walls (Kalemegdan, Petrovaradin, etc.)
+    // Historic fortress walls, retaining walls, stone walls & cliffs/escarpments
     const wallBotZ = openShell
       ? undefined
       : multiPartMode
         ? (nx: number, ny: number) => Math.max(0.3, sampleZ(nx, ny) - 0.5)
         : () => 0;
     for (const w of cityData.walls ?? []) {
-      const wWidth = w.kind === 'city_wall' ? 1.3 : 0.9;
-      const wHeight = w.kind === 'city_wall' ? 2.4 : 1.5;
+      const wWidth =
+        w.kind === 'city_wall'
+          ? 1.3
+          : w.kind === 'cliff'
+            ? 1.1
+            : w.kind === 'retaining_wall'
+              ? 0.9
+              : 0.7;
+      const wHeight =
+        w.kind === 'city_wall'
+          ? 2.4
+          : w.kind === 'cliff'
+            ? 1.8
+            : w.kind === 'retaining_wall'
+              ? 1.5
+              : 1.2;
+      const wColor = w.kind === 'cliff' ? '#8b8175' : '#b5aa98';
       const resolved = hasCutout ? resolveRoadOverWater(w.points, 0.003) : w.points;
       const clipped = clipPolylineOutsideBuildings(resolved);
       for (const subPts of clipped) {
@@ -2373,7 +2413,7 @@ function buildUnifiedInternal(
           0.5,
           wallBotZ
         );
-        if (g) buildingItems.push({ geom: g, colorHex: '#b5aa98' });
+        if (g) buildingItems.push({ geom: g, colorHex: wColor });
       }
     }
   }
@@ -2706,11 +2746,13 @@ export function buildTier1Preview(
   }
   if (cityData && (settings.layers.water || settings.layers.greenery || settings.layers.roads || settings.layers.buildings)) {
     sourceParts.push(
-      cityData.source === 'overture-pmtiles'
-        ? 'Overture'
-        : cityData.source === 'osm-overpass'
-          ? 'OSM'
-          : 'Demo OSM'
+      cityData.source === 'overture-osm-hybrid'
+        ? 'Overture + OSM'
+        : cityData.source === 'overture-pmtiles'
+          ? 'Overture'
+          : cityData.source === 'osm-overpass'
+            ? 'OSM'
+            : 'Demo OSM'
     );
   }
 

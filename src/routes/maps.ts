@@ -17,6 +17,7 @@ import {
   buildTier1Preview,
   buildUnifiedMapMeshes,
 } from '../map-engine/meshBuilder.js';
+import { fetchHybridMapFeatures } from '../map-engine/hybridProvider.js';
 import { fetchMapFeatures } from '../map-engine/overpass.js';
 import { fetchOvertureMapFeatures } from '../map-engine/overtureProvider.js';
 import { analyzePrintability } from '../map-engine/printabilityCheck.js';
@@ -116,7 +117,7 @@ const mapRequestSchema = z.object({
   customPlatesX: z.number().int().min(1).max(8).optional(),
   customPlatesY: z.number().int().min(1).max(8).optional(),
   markerMount: z.enum(['socket', 'raised']).default('socket'),
-  mapProvider: z.enum(['overpass', 'overture']).default('overture'),
+  mapProvider: z.enum(['hybrid', 'overpass', 'overture']).default('hybrid'),
   filamentColorCount: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]).default(1),
   roadColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   buildingColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
@@ -154,7 +155,7 @@ function buildPreviewCacheKey(
     settings.customPlatesX ?? '',
     settings.customPlatesY ?? '',
     settings.markerMount ?? 'socket',
-    settings.mapProvider ?? 'overpass',
+    settings.mapProvider ?? 'hybrid',
     settings.woodFinishId,
     settings.reliefMaterialId,
     settings.baseThicknessMm,
@@ -202,17 +203,23 @@ async function fetchMapInputs(
         })
       : Promise.resolve(null),
     needsOsm
-      ? settings.mapProvider === 'overture'
-        ? fetchOvertureMapFeatures(bounds, {
+      ? (settings.mapProvider ?? 'hybrid') === 'hybrid'
+        ? fetchHybridMapFeatures(bounds, {
             includeBuildings,
             includeMinorRoads,
             offlineFallbackOnly,
           })
-        : fetchMapFeatures(bounds, {
-            includeBuildings,
-            includeMinorRoads,
-            offlineFallbackOnly,
-          })
+        : settings.mapProvider === 'overture'
+          ? fetchOvertureMapFeatures(bounds, {
+              includeBuildings,
+              includeMinorRoads,
+              offlineFallbackOnly,
+            })
+          : fetchMapFeatures(bounds, {
+              includeBuildings,
+              includeMinorRoads,
+              offlineFallbackOnly,
+            })
       : Promise.resolve(null),
   ]);
 
