@@ -91,7 +91,7 @@ const markerSchema = z.object({
 const mapRequestSchema = z.object({
   bounds: boundsSchema,
   mode: z.enum(['terrain', 'city']).default('city'),
-  frameSizeId: z.string().min(1).default('30x30'),
+  frameSizeId: z.string().min(1).default('25x25'),
   woodFinishId: z.string().min(1).default('oak'),
   reliefMaterialId: z.string().min(1).default('pla-ivory'),
   baseThicknessMm: z.number().finite().min(1.2).max(10).default(1.8),

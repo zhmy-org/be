@@ -559,7 +559,7 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     }
 
     expect(riversideInWater).toBe(0);
-    expect(riversideMaxCenterX).toBeLessThan(-0.04);
+    expect(riversideMaxCenterX).toBeLessThan(-0.038);
     expect(riversideUpper).toBeGreaterThan(0);
     expect(riversideLower).toBeGreaterThan(0);
     expect(implicitBridgeInWater).toBeGreaterThan(0);
@@ -762,7 +762,7 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       payload: { ...SAMPLE_MAP_PAYLOAD, format: 'svg' },
     });
     expect(svgRes.statusCode).toBe(200);
-    expect(svgRes.body).toContain('width="240mm"');
+    expect(svgRes.body).toContain('width="190mm"');
     expect(svgRes.body).toContain('<g id="water-cutout"');
 
     // Admin -> 200 JSON job spec
@@ -934,8 +934,8 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
         const x = bPos.getX(i);
         if (x > maxBldgX) maxBldgX = x;
       }
-      // Land building ends at x=0.25 -> (0.25 - 0.5) * 240 = -60 mm
-      expect(maxBldgX).toBeLessThan(-55);
+      // Land building ends at x=0.25 -> (0.25 - 0.5) * 190 = -47.5 mm
+      expect(maxBldgX).toBeLessThan(-45);
     } finally {
       builtCutout.allExportGeometries.forEach((g) => g.dispose());
     }
@@ -1251,17 +1251,33 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     await app.close();
   });
 
-  it('supports custom X2D multi-plate frame sizes up to 8x8 (1920x1920mm insert)', async () => {
+  it('supports custom X2D multi-plate frame sizes up to 8x8 (1520x1520mm insert) and 95x95/190x95 entry sizes', async () => {
+    const mini95 = resolveFrameSize('14x14')!;
+    expect(mini95.innerWidthMm).toBe(95);
+    expect(mini95.innerHeightMm).toBe(95);
+    expect(getMarkerSocketSpec(mini95).tier).toBe('small');
+
+    const desk190x95 = resolveFrameSize('24x14')!;
+    expect(desk190x95.innerWidthMm).toBe(190);
+    expect(desk190x95.innerHeightMm).toBe(95);
+    expect(desk190x95.outerHeightMm).toBe(145);
+    expect(getMarkerSocketSpec(desk190x95).tier).toBe('small');
+
     const custom8x8 = resolveFrameSize('custom', 8, 8)!;
-    expect(custom8x8.innerWidthMm).toBe(1920);
-    expect(custom8x8.innerHeightMm).toBe(1920);
-    expect(custom8x8.outerWidthMm).toBe(2000);
-    expect(custom8x8.outerHeightMm).toBe(2000);
+    expect(custom8x8.innerWidthMm).toBe(1520);
+    expect(custom8x8.innerHeightMm).toBe(1520);
+    expect(custom8x8.outerWidthMm).toBe(1600);
+    expect(custom8x8.outerHeightMm).toBe(1600);
     expect(getMarkerSocketSpec(custom8x8).tier).toBe('large');
 
     // Legacy IDs still resolve cleanly
-    expect(resolveFrameSize('30x40')?.id).toBe('54x30');
-    expect(resolveFrameSize('40x50')?.id).toBe('54x54');
+    expect(resolveFrameSize('20x20')?.id).toBe('24x14');
+    expect(resolveFrameSize('24x15')?.id).toBe('24x14');
+    expect(resolveFrameSize('30x30')?.id).toBe('25x25');
+    expect(resolveFrameSize('30x40')?.id).toBe('44x25');
+    expect(resolveFrameSize('54x30')?.id).toBe('44x25');
+    expect(resolveFrameSize('40x50')?.id).toBe('44x44');
+    expect(resolveFrameSize('54x54')?.id).toBe('44x44');
 
     const { app, login } = await setupAppWithUsers();
     const adminCookie = await login('admin@example.com', 'AdminPass123!');
@@ -1284,9 +1300,9 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       woodFrameCutListMm: { innerInsertWidthMm: number; outerWidthMm: number };
       markerSocketSpec: { tier: string; holeDiameterMm: number };
     };
-    expect(spec.plates).toEqual({ cols: 8, rows: 8, tileMm: 240 });
-    expect(spec.woodFrameCutListMm.innerInsertWidthMm).toBe(1920);
-    expect(spec.woodFrameCutListMm.outerWidthMm).toBe(2000);
+    expect(spec.plates).toEqual({ cols: 8, rows: 8, tileMm: 190 });
+    expect(spec.woodFrameCutListMm.innerInsertWidthMm).toBe(1520);
+    expect(spec.woodFrameCutListMm.outerWidthMm).toBe(1600);
     expect(spec.markerSocketSpec).toMatchObject({ tier: 'large', holeDiameterMm: 4.35 });
 
     await app.close();
@@ -1500,8 +1516,8 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       const roadPos = built.roadsGeometry.getAttribute('position');
       expect(roadPos.count).toBeGreaterThan(0);
 
-      // In 240x240mm coords: building spans X=[-24, 24], Y=[-24, 24]
-      // Ground road runs along y=0.5 -> Y=0; bridge runs along y=0.45 -> Y=+12
+      // In 190x190mm coords: building spans X=[-19, 19], Y=[-19, 19]
+      // Ground road runs along y=0.5 -> Y=0; bridge runs along y=0.45 -> Y=+9.5
       let groundInside = 0;
       let groundWest = 0;
       let groundEast = 0;
@@ -1511,12 +1527,12 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
         const minX = Math.min(roadPos.getX(i), roadPos.getX(i + 1), roadPos.getX(i + 2));
         const maxX = Math.max(roadPos.getX(i), roadPos.getX(i + 1), roadPos.getX(i + 2));
         const cy = (roadPos.getY(i) + roadPos.getY(i + 1) + roadPos.getY(i + 2)) / 3;
-        const overlapsBuildingX = maxX > -20 && minX < 20;
+        const overlapsBuildingX = maxX > -15 && minX < 15;
         if (Math.abs(cy - 0) < 4) {
           if (overlapsBuildingX) groundInside++;
-          if (minX < -28) groundWest++;
-          if (maxX > 28) groundEast++;
-        } else if (Math.abs(cy - 12) < 4) {
+          if (minX < -22) groundWest++;
+          if (maxX > 22) groundEast++;
+        } else if (Math.abs(cy - 9.5) < 4) {
           if (overlapsBuildingX) bridgeInside++;
         }
       }
@@ -1531,9 +1547,9 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
   });
 
   it('splits multi-plate exports along complementary 45-degree scarf planes into ZIP archives', async () => {
-    // Unit test on a 480x240x4mm (2x1) box centered at Z=[0, 4]
-    const frame2x1 = resolveFrameSize('54x30')!;
-    const box = new THREE.BoxGeometry(480, 240, 4);
+    // Unit test on a 380x190x4mm (2x1) box centered at Z=[0, 4]
+    const frame2x1 = resolveFrameSize('44x25')!;
+    const box = new THREE.BoxGeometry(380, 190, 4);
     box.translate(0, 0, 2);
     const tiles = splitNamedPartsIntoTiles([{ name: 'Base', geometry: box }], frame2x1);
     try {
@@ -1567,14 +1583,14 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
 
       expect(Math.abs(lMinZ)).toBeLessThan(1e-3);
       expect(Math.abs(rMinZ)).toBeLessThan(1e-3);
-      // Left plate (centered at x=-120) keeps x - z <= 0 -> at z=0: x=+120, at z=4: x=+124 (4mm scarf overhang!)
-      expect(Math.abs(lMaxXAtBot - 120)).toBeLessThan(0.05);
-      expect(Math.abs(lMaxXAtTop - 124)).toBeLessThan(0.05);
-      expect(Math.abs(lMinX - -120)).toBeLessThan(0.05);
-      // Right plate (centered at x=+120) keeps x - z >= 0 -> at z=0: x=-120, at z=4: x=-116 (exact mating bevel!)
-      expect(Math.abs(rMinXAtBot - -120)).toBeLessThan(0.05);
-      expect(Math.abs(rMinXAtTop - -116)).toBeLessThan(0.05);
-      expect(Math.abs(rMaxX - 120)).toBeLessThan(0.05);
+      // Left plate (centered at x=-95) keeps x - z <= 0 -> at z=0: x=+95, at z=4: x=+99 (4mm scarf overhang!)
+      expect(Math.abs(lMaxXAtBot - 95)).toBeLessThan(0.05);
+      expect(Math.abs(lMaxXAtTop - 99)).toBeLessThan(0.05);
+      expect(Math.abs(lMinX - -95)).toBeLessThan(0.05);
+      // Right plate (centered at x=+95) keeps x - z >= 0 -> at z=0: x=-95, at z=4: x=-91 (exact mating bevel!)
+      expect(Math.abs(rMinXAtBot - -95)).toBeLessThan(0.05);
+      expect(Math.abs(rMinXAtTop - -91)).toBeLessThan(0.05);
+      expect(Math.abs(rMaxX - 95)).toBeLessThan(0.05);
     } finally {
       box.dispose();
       for (const t of tiles) {
@@ -1586,14 +1602,14 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     const { app, login } = await setupAppWithUsers();
     const adminCookie = await login('admin@example.com', 'AdminPass123!');
 
-    // 2x2 (54x54) 3MF export -> ZIP of 4 valid .3mf files + README-plates.txt
+    // 2x2 (44x44) 3MF export -> ZIP of 4 valid .3mf files + README-plates.txt
     const zip3mfRes = await app.inject({
       method: 'POST',
       url: '/api/v1/admin/maps/export',
       headers: { cookie: adminCookie },
       payload: {
         ...SAMPLE_MAP_PAYLOAD,
-        frameSizeId: '54x54',
+        frameSizeId: '44x44',
         resolution: 48,
         mapProvider: 'overpass',
         format: '3mf',
@@ -1615,14 +1631,14 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     expect(modelXml).toContain('name="Roads"');
     expect(modelXml).toContain('name="Buildings"');
 
-    // 2x1 (54x30) STL export -> ZIP of 2 valid binary .stl files + README-plates.txt
+    // 2x1 (44x25) STL export -> ZIP of 2 valid binary .stl files + README-plates.txt
     const zipStlRes = await app.inject({
       method: 'POST',
       url: '/api/v1/admin/maps/export',
       headers: { cookie: adminCookie },
       payload: {
         ...SAMPLE_MAP_PAYLOAD,
-        frameSizeId: '54x30',
+        frameSizeId: '44x25',
         resolution: 48,
         mapProvider: 'overpass',
         format: 'stl',

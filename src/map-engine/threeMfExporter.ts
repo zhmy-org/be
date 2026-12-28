@@ -116,9 +116,17 @@ function serializeMeshObject(
     const shellAttr = geom.getAttribute('shellId') as THREE.BufferAttribute | undefined;
     const arr = pos.array as ArrayLike<number>;
     const vertMap = new Map<string, number>();
-    const seenTris = new Set<string>();
+    const triBuckets = new Map<
+      string,
+      Array<{ v1: number; v2: number; v3: number; key: string }>
+    >();
     const verticesXml: string[] = [];
-    const trianglesXml: string[] = [];
+
+    const canonKey = (a: number, b: number, c: number): string => {
+      if (a < b && a < c) return `${a},${b},${c}`;
+      if (b < a && b < c) return `${b},${c},${a}`;
+      return `${c},${a},${b}`;
+    };
 
     const addVertex = (sid: number, x: number, y: number, z: number): number => {
       const qx = Math.round(x * 1000);
@@ -144,14 +152,30 @@ function serializeMeshObject(
       const v3 = addVertex(sid, arr[i + 6], arr[i + 7], arr[i + 8]);
       if (v1 === v2 || v2 === v3 || v1 === v3) continue;
 
-      let triKey: string;
-      if (v1 < v2 && v1 < v3) triKey = `${v1},${v2},${v3}`;
-      else if (v2 < v1 && v2 < v3) triKey = `${v2},${v3},${v1}`;
-      else triKey = `${v3},${v1},${v2}`;
-      if (seenTris.has(triKey)) continue;
-      seenTris.add(triKey);
+      const key = canonKey(v1, v2, v3);
+      const revKey = canonKey(v1, v3, v2);
+      const sorted = [v1, v2, v3].sort((a, b) => a - b);
+      const bucketKey = `${sorted[0]},${sorted[1]},${sorted[2]}`;
+      let bucket = triBuckets.get(bucketKey);
+      if (!bucket) {
+        bucket = [];
+        triBuckets.set(bucketKey, bucket);
+      }
+      if (bucket.some((e) => e.key === key)) continue;
+      const oppIdx = bucket.findIndex((e) => e.key === revKey);
+      if (oppIdx !== -1) {
+        // Cancel zero-volume back-to-back opposite-winding triangle pair
+        bucket.splice(oppIdx, 1);
+        continue;
+      }
+      bucket.push({ v1, v2, v3, key });
+    }
 
-      trianglesXml.push(`<triangle v1="${v1}" v2="${v2}" v3="${v3}" />`);
+    const trianglesXml: string[] = [];
+    for (const bucket of triBuckets.values()) {
+      for (const e of bucket) {
+        trianglesXml.push(`<triangle v1="${e.v1}" v2="${e.v2}" v3="${e.v3}" />`);
+      }
     }
 
     if (trianglesXml.length === 0) return null;
