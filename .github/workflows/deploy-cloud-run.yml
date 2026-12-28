@@ -1,0 +1,163 @@
+name: Deploy Cloud Run Service
+
+on:
+  workflow_dispatch:
+    inputs:
+      service_name:
+        description: Cloud Run service name
+        required: false
+        default: zhmy-be
+        type: string
+      region:
+        description: Cloud Run region (Tier-1 europe-west1 keeps Always Free active)
+        required: false
+        default: europe-west1
+        type: string
+      memory:
+        description: Memory limit
+        required: false
+        default: 2Gi
+        type: string
+      cpu:
+        description: CPU limit
+        required: false
+        default: '1'
+        type: string
+      max_instances:
+        description: Maximum container instances (FinOps guardrail)
+        required: false
+        default: '2'
+        type: string
+      timeout:
+        description: Request timeout in seconds
+        required: false
+        default: '60'
+        type: string
+      allow_unauthenticated:
+        description: Allow public unauthenticated traffic (set false for private BFF worker services)
+        required: false
+        default: true
+        type: boolean
+      auth_store:
+        description: Auth/Order storage backend (memory | prisma)
+        required: false
+        default: memory
+        type: string
+      cors_origin:
+        description: Comma-separated allowed CORS origins (optional for same-origin Firebase Hosting)
+        required: false
+        default: ''
+        type: string
+
+  workflow_call:
+    inputs:
+      service_name:
+        description: Cloud Run service name
+        required: true
+        type: string
+      region:
+        description: Cloud Run region
+        required: false
+        default: europe-west1
+        type: string
+      memory:
+        description: Memory limit
+        required: false
+        default: 2Gi
+        type: string
+      cpu:
+        description: CPU limit
+        required: false
+        default: '1'
+        type: string
+      max_instances:
+        description: Maximum container instances
+        required: false
+        default: '2'
+        type: string
+      timeout:
+        description: Request timeout in seconds
+        required: false
+        default: '60'
+        type: string
+      allow_unauthenticated:
+        description: Allow public unauthenticated traffic
+        required: false
+        default: false
+        type: boolean
+      auth_store:
+        description: Auth/Order storage backend (memory | prisma)
+        required: false
+        default: memory
+        type: string
+      cors_origin:
+        description: Comma-separated allowed CORS origins
+        required: false
+        default: ''
+        type: string
+    secrets:
+      GCP_PROJECT_ID:
+        required: true
+      GCP_SA_KEY:
+        required: true
+      DATABASE_URL:
+        required: false
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.service_name || 'zhmy-be' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Deploy to Cloud Run
+        env:
+          SERVICE_NAME: ${{ inputs.service_name || 'zhmy-be' }}
+          REGION: ${{ inputs.region || 'europe-west1' }}
+          MEMORY: ${{ inputs.memory || '2Gi' }}
+          CPU: ${{ inputs.cpu || '1' }}
+          MAX_INSTANCES: ${{ inputs.max_instances || '2' }}
+          TIMEOUT: ${{ inputs.timeout || '60' }}
+          ALLOW_UNAUTH: ${{ inputs.allow_unauthenticated }}
+          AUTH_STORE: ${{ inputs.auth_store || 'memory' }}
+          CORS_ORIGIN: ${{ inputs.cors_origin || '' }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          AUTH_FLAG="--allow-unauthenticated"
+          if [[ "$ALLOW_UNAUTH" == "false" ]]; then
+            AUTH_FLAG="--no-allow-unauthenticated"
+          fi
+
+          ENV_VARS="NODE_ENV=production,HOST=0.0.0.0,TRUST_PROXY=true,COOKIE_SECURE=true,SESSION_COOKIE_NAME=__session,AUTH_STORE=${AUTH_STORE}"
+          if [[ -n "$CORS_ORIGIN" ]]; then
+            ENV_VARS="${ENV_VARS},CORS_ORIGIN=${CORS_ORIGIN}"
+          fi
+          if [[ -n "$DATABASE_URL" ]]; then
+            ENV_VARS="${ENV_VARS},DATABASE_URL=${DATABASE_URL}"
+          fi
+
+          gcloud run deploy "$SERVICE_NAME" \
+            --source . \
+            --region "$REGION" \
+            --min-instances=0 \
+            --max-instances="$MAX_INSTANCES" \
+            --memory="$MEMORY" \
+            --cpu="$CPU" \
+            --timeout="$TIMEOUT" \
+            "$AUTH_FLAG" \
+            --set-env-vars "$ENV_VARS"
