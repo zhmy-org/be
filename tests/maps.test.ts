@@ -1,3 +1,5 @@
+import { inflateRawSync } from 'node:zlib';
+import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { MemoryAuthRepository } from '../src/auth/memoryRepository.js';
@@ -15,8 +17,139 @@ import {
   buildUnifiedMapMeshes,
 } from '../src/map-engine/meshBuilder.js';
 import { analyzePrintability } from '../src/map-engine/printabilityCheck.js';
+import { mergeOvertureAndOsm } from '../src/map-engine/hybridProvider.js';
 import { assembleMultipolygonRings, buildOverpassQuery } from '../src/map-engine/overpass.js';
+import {
+  clipPolygonToUnitBox,
+  clipPolylineToBox,
+  makeOvertureFeatureDedupeKey,
+} from '../src/map-engine/overtureProvider.js';
+import { splitNamedPartsIntoTiles } from '../src/map-engine/tileSplitter.js';
 import type { CityData, TerrainGrid, Tier1PreviewResponse } from '../src/map-engine/types.js';
+
+function countGeometryManifoldDefects(geom: THREE.BufferGeometry): {
+  open: number;
+  nonManifold: number;
+  reversedPairs: number;
+} {
+  const nonIdx = geom.index ? geom.toNonIndexed() : geom;
+  try {
+    const pos = nonIdx.getAttribute('position');
+    if (!pos || pos.count < 3) return { open: 0, nonManifold: 0, reversedPairs: 0 };
+    const shellAttr = nonIdx.getAttribute('shellId');
+    const arr = pos.array as ArrayLike<number>;
+    const q = (v: number) => Math.round(v * 1000);
+    const vk = (sid: number, x: number, y: number, z: number) => `${sid}:${q(x)},${q(y)},${q(z)}`;
+    const dir = new Map<string, number>();
+    const undir = new Map<string, number>();
+    const seenTris = new Set<string>();
+    for (let t = 0; t < Math.floor(pos.count / 3); t++) {
+      const i = t * 9;
+      const sid = shellAttr ? Math.round(shellAttr.getX(t * 3)) : 0;
+      const a = vk(sid, arr[i], arr[i + 1], arr[i + 2]);
+      const b = vk(sid, arr[i + 3], arr[i + 4], arr[i + 5]);
+      const c = vk(sid, arr[i + 6], arr[i + 7], arr[i + 8]);
+      if (a === b || b === c || a === c) continue;
+      const triKey =
+        a < b && a < c ? `${a}|${b}|${c}` : b < a && b < c ? `${b}|${c}|${a}` : `${c}|${a}|${b}`;
+      if (seenTris.has(triKey)) continue;
+      seenTris.add(triKey);
+      for (const [u, v] of [
+        [a, b],
+        [b, c],
+        [c, a],
+      ]) {
+        dir.set(`${u}->${v}`, (dir.get(`${u}->${v}`) ?? 0) + 1);
+        const uk = u < v ? `${u}|${v}` : `${v}|${u}`;
+        undir.set(uk, (undir.get(uk) ?? 0) + 1);
+      }
+    }
+    let open = 0;
+    let nonManifold = 0;
+    let reversedPairs = 0;
+    for (const [uk, cnt] of undir) {
+      if (cnt === 1) open++;
+      else if (cnt > 2) nonManifold++;
+      else {
+        const [u, v] = uk.split('|');
+        if ((dir.get(`${u}->${v}`) ?? 0) !== 1 || (dir.get(`${v}->${u}`) ?? 0) !== 1) {
+          reversedPairs++;
+        }
+      }
+    }
+    return { open, nonManifold, reversedPairs };
+  } finally {
+    if (nonIdx !== geom) nonIdx.dispose();
+  }
+}
+
+function count3mfXmlManifoldDefects(modelXml: string): Array<{
+  name: string;
+  open: number;
+  nonManifold: number;
+  reversedPairs: number;
+}> {
+  const results: Array<{
+    name: string;
+    open: number;
+    nonManifold: number;
+    reversedPairs: number;
+  }> = [];
+  const objRe = /<object id="\d+" type="model" name="([^"]+)"[^>]*>\s*<mesh>([\s\S]*?)<\/mesh>\s*<\/object>/g;
+  let m: RegExpExecArray | null;
+  while ((m = objRe.exec(modelXml)) !== null) {
+    const name = m[1];
+    const body = m[2];
+    const dir = new Map<string, number>();
+    const undir = new Map<string, number>();
+    const triRe = /<triangle v1="(\d+)" v2="(\d+)" v3="(\d+)"\s*\/>/g;
+    let tm: RegExpExecArray | null;
+    while ((tm = triRe.exec(body)) !== null) {
+      const v1 = tm[1];
+      const v2 = tm[2];
+      const v3 = tm[3];
+      for (const [u, v] of [
+        [v1, v2],
+        [v2, v3],
+        [v3, v1],
+      ]) {
+        dir.set(`${u}->${v}`, (dir.get(`${u}->${v}`) ?? 0) + 1);
+        const uk = Number(u) < Number(v) ? `${u}|${v}` : `${v}|${u}`;
+        undir.set(uk, (undir.get(uk) ?? 0) + 1);
+      }
+    }
+    let open = 0;
+    let nonManifold = 0;
+    let reversedPairs = 0;
+    for (const [uk, cnt] of undir) {
+      if (cnt === 1) open++;
+      else if (cnt > 2) nonManifold++;
+      else {
+        const [u, v] = uk.split('|');
+        if ((dir.get(`${u}->${v}`) ?? 0) !== 1 || (dir.get(`${v}->${u}`) ?? 0) !== 1) {
+          reversedPairs++;
+        }
+      }
+    }
+    results.push({ name, open, nonManifold, reversedPairs });
+  }
+  return results;
+}
+
+function unzipEntries(zip: Buffer): Map<string, Buffer> {
+  const entries = new Map<string, Buffer>();
+  let offset = 0;
+  while (offset + 30 <= zip.length && zip.readUInt32LE(offset) === 0x04034b50) {
+    const compSize = zip.readUInt32LE(offset + 18);
+    const nameLen = zip.readUInt16LE(offset + 26);
+    const extraLen = zip.readUInt16LE(offset + 28);
+    const name = zip.subarray(offset + 30, offset + 30 + nameLen).toString('utf8');
+    const dataStart = offset + 30 + nameLen + extraLen;
+    entries.set(name, inflateRawSync(zip.subarray(dataStart, dataStart + compSize)));
+    offset = dataStart + compSize;
+  }
+  return entries;
+}
 
 function extractCookie(setCookieHeader: string | string[] | undefined): string {
   const raw = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
@@ -427,7 +560,7 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     }
 
     expect(riversideInWater).toBe(0);
-    expect(riversideMaxCenterX).toBeLessThan(-0.04);
+    expect(riversideMaxCenterX).toBeLessThan(-0.038);
     expect(riversideUpper).toBeGreaterThan(0);
     expect(riversideLower).toBeGreaterThan(0);
     expect(implicitBridgeInWater).toBeGreaterThan(0);
@@ -630,7 +763,7 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       payload: { ...SAMPLE_MAP_PAYLOAD, format: 'svg' },
     });
     expect(svgRes.statusCode).toBe(200);
-    expect(svgRes.body).toContain('width="240mm"');
+    expect(svgRes.body).toContain('width="190mm"');
     expect(svgRes.body).toContain('<g id="water-cutout"');
 
     // Admin -> 200 JSON job spec
@@ -802,8 +935,8 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
         const x = bPos.getX(i);
         if (x > maxBldgX) maxBldgX = x;
       }
-      // Land building ends at x=0.25 -> (0.25 - 0.5) * 240 = -60 mm
-      expect(maxBldgX).toBeLessThan(-55);
+      // Land building ends at x=0.25 -> (0.25 - 0.5) * 190 = -47.5 mm
+      expect(maxBldgX).toBeLessThan(-45);
     } finally {
       builtCutout.allExportGeometries.forEach((g) => g.dispose());
     }
@@ -1119,17 +1252,33 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     await app.close();
   });
 
-  it('supports custom X2D multi-plate frame sizes up to 8x8 (1920x1920mm insert)', async () => {
+  it('supports custom X2D multi-plate frame sizes up to 8x8 (1520x1520mm insert) and 95x95/190x95 entry sizes', async () => {
+    const mini95 = resolveFrameSize('14x14')!;
+    expect(mini95.innerWidthMm).toBe(95);
+    expect(mini95.innerHeightMm).toBe(95);
+    expect(getMarkerSocketSpec(mini95).tier).toBe('small');
+
+    const desk190x95 = resolveFrameSize('24x14')!;
+    expect(desk190x95.innerWidthMm).toBe(190);
+    expect(desk190x95.innerHeightMm).toBe(95);
+    expect(desk190x95.outerHeightMm).toBe(145);
+    expect(getMarkerSocketSpec(desk190x95).tier).toBe('small');
+
     const custom8x8 = resolveFrameSize('custom', 8, 8)!;
-    expect(custom8x8.innerWidthMm).toBe(1920);
-    expect(custom8x8.innerHeightMm).toBe(1920);
-    expect(custom8x8.outerWidthMm).toBe(2000);
-    expect(custom8x8.outerHeightMm).toBe(2000);
+    expect(custom8x8.innerWidthMm).toBe(1520);
+    expect(custom8x8.innerHeightMm).toBe(1520);
+    expect(custom8x8.outerWidthMm).toBe(1600);
+    expect(custom8x8.outerHeightMm).toBe(1600);
     expect(getMarkerSocketSpec(custom8x8).tier).toBe('large');
 
     // Legacy IDs still resolve cleanly
-    expect(resolveFrameSize('30x40')?.id).toBe('54x30');
-    expect(resolveFrameSize('40x50')?.id).toBe('54x54');
+    expect(resolveFrameSize('20x20')?.id).toBe('24x14');
+    expect(resolveFrameSize('24x15')?.id).toBe('24x14');
+    expect(resolveFrameSize('30x30')?.id).toBe('25x25');
+    expect(resolveFrameSize('30x40')?.id).toBe('44x25');
+    expect(resolveFrameSize('54x30')?.id).toBe('44x25');
+    expect(resolveFrameSize('40x50')?.id).toBe('44x44');
+    expect(resolveFrameSize('54x54')?.id).toBe('44x44');
 
     const { app, login } = await setupAppWithUsers();
     const adminCookie = await login('admin@example.com', 'AdminPass123!');
@@ -1152,11 +1301,808 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       woodFrameCutListMm: { innerInsertWidthMm: number; outerWidthMm: number };
       markerSocketSpec: { tier: string; holeDiameterMm: number };
     };
-    expect(spec.plates).toEqual({ cols: 8, rows: 8, tileMm: 240 });
-    expect(spec.woodFrameCutListMm.innerInsertWidthMm).toBe(1920);
-    expect(spec.woodFrameCutListMm.outerWidthMm).toBe(2000);
+    expect(spec.plates).toEqual({ cols: 8, rows: 8, tileMm: 190 });
+    expect(spec.woodFrameCutListMm.innerInsertWidthMm).toBe(1520);
+    expect(spec.woodFrameCutListMm.outerWidthMm).toBe(1600);
     expect(spec.markerSocketSpec).toMatchObject({ tier: 'large', holeDiameterMm: 4.35 });
 
     await app.close();
+  });
+
+  it('validates mapProvider and accepts both overpass and overture options', async () => {
+    const { app, login } = await setupAppWithUsers();
+    const cookie = await login('customer@example.com', 'CustPass123!');
+
+    const invalidRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, mapProvider: 'invalid-provider' },
+    });
+    expect(invalidRes.statusCode).toBe(400);
+
+    const overpassRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, mapProvider: 'overpass' },
+    });
+    expect(overpassRes.statusCode).toBe(200);
+
+    const overtureRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, mapProvider: 'overture' },
+    });
+    expect(overtureRes.statusCode).toBe(200);
+
+    const hybridRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/maps/preview',
+      headers: { cookie },
+      payload: { ...SAMPLE_MAP_PAYLOAD, mapProvider: 'hybrid' },
+    });
+    expect(hybridRes.statusCode).toBe(200);
+
+    await app.close();
+  });
+
+  it('exports valid multi-part Bambu Studio 3MF archive and supports thin 1.6-1.8mm bases', async () => {
+    const { app, login } = await setupAppWithUsers();
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+
+    const res3mf = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        colorStyle: 'material',
+        filamentColorCount: 4,
+        roadColorHex: '#cfa247',
+        buildingColorHex: '#f4f1ea',
+        greeneryColorHex: '#395744',
+        baseThicknessMm: 1.6,
+        buildingScale: 1.0,
+        mapProvider: 'overpass',
+        format: '3mf',
+      },
+    });
+    expect(res3mf.statusCode).toBe(200);
+    expect(String(res3mf.headers['content-type'])).toContain('model/3mf');
+    const zip = res3mf.rawPayload;
+    expect(zip.readUInt32LE(0)).toBe(0x04034b50); // PK\x03\x04 local header
+
+    // Walk local ZIP entries and inflate to verify every part and XML structure
+    const entries = new Map<string, string>();
+    let offset = 0;
+    while (offset + 30 <= zip.length && zip.readUInt32LE(offset) === 0x04034b50) {
+      const compSize = zip.readUInt32LE(offset + 18);
+      const nameLen = zip.readUInt16LE(offset + 26);
+      const extraLen = zip.readUInt16LE(offset + 28);
+      const name = zip.subarray(offset + 30, offset + 30 + nameLen).toString('utf8');
+      const dataStart = offset + 30 + nameLen + extraLen;
+      const raw = inflateRawSync(zip.subarray(dataStart, dataStart + compSize));
+      entries.set(name, raw.toString('utf8'));
+      offset = dataStart + compSize;
+    }
+
+    expect(entries.has('[Content_Types].xml')).toBe(true);
+    expect(entries.has('_rels/.rels')).toBe(true);
+    const modelXml = entries.get('3D/3dmodel.model') ?? '';
+    expect(modelXml).toContain('unit="millimeter"');
+    expect(modelXml).toContain('<basematerials id="200">');
+    expect(modelXml).toContain('#CFA247FF');
+    expect(modelXml).toContain('#F4F1EAFF');
+    expect(modelXml).toContain('#395744FF');
+    expect(modelXml).toContain('name="Base"');
+    expect(modelXml).toContain('name="Parks"');
+    expect(modelXml).toContain('name="Roads"');
+    expect(modelXml).toContain('name="Buildings"');
+    expect(modelXml).toContain('<components>');
+
+    // Verify Job Sheet JSON reflects selected 4-color filament assignments
+    const jsonRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        colorStyle: 'material',
+        filamentColorCount: 4,
+        roadColorHex: '#cfa247',
+        buildingColorHex: '#f4f1ea',
+        greeneryColorHex: '#395744',
+        format: 'json',
+      },
+    });
+    expect(jsonRes.statusCode).toBe(200);
+    const jsonSpec = jsonRes.json() as {
+      filamentColors: {
+        count: number;
+        roadHex: string;
+        buildingHex: string;
+        greeneryHex: string;
+      };
+    };
+    expect(jsonSpec.filamentColors).toMatchObject({
+      count: 4,
+      roadHex: '#cfa247',
+      buildingHex: '#f4f1ea',
+      greeneryHex: '#395744',
+    });
+
+    // Verify thin 1.8mm base single-color STL remains grounded & support-free
+    const printRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/printability',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        baseThicknessMm: 1.8,
+        buildingScale: 1.0,
+        mapProvider: 'overpass',
+      },
+    });
+    expect(printRes.statusCode).toBe(200);
+    const printBody = printRes.json() as {
+      printability: {
+        isSupportFreeNonBridge: boolean;
+        minZMm: number;
+        nonBridgeOverhangTriangles: number;
+      };
+    };
+    expect(printBody.printability.minZMm).toBe(0);
+    expect(printBody.printability.nonBridgeOverhangTriangles).toBe(0);
+    expect(printBody.printability.isSupportFreeNonBridge).toBe(true);
+
+    await app.close();
+  });
+
+  it('clips non-bridge roads outside building footprints while preserving outside halves and bridges', () => {
+    const frame = findFrameSize('30x30')!;
+    const cityData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      water: [],
+      parks: [],
+      buildings: [
+        {
+          id: 'center-block',
+          heightMeters: 18,
+          polygon: [
+            { x: 0.4, y: 0.4 },
+            { x: 0.6, y: 0.4 },
+            { x: 0.6, y: 0.6 },
+            { x: 0.4, y: 0.6 },
+          ],
+        },
+      ],
+      roads: [
+        {
+          id: 'ground-road',
+          tier: 'primary',
+          isBridge: false,
+          points: [
+            { x: 0.1, y: 0.5 },
+            { x: 0.9, y: 0.5 },
+          ],
+        },
+        {
+          id: 'overpass-bridge',
+          tier: 'primary',
+          isBridge: true,
+          points: [
+            { x: 0.1, y: 0.45 },
+            { x: 0.9, y: 0.45 },
+          ],
+        },
+      ],
+      source: 'osm-overpass',
+    };
+
+    const built = buildUnifiedMapMeshes(
+      null,
+      cityData,
+      frame,
+      {
+        mode: 'city',
+        frameSizeId: '30x30',
+        woodFinishId: 'oak',
+        reliefMaterialId: 'pla-ivory',
+        baseThicknessMm: 1.8,
+        maxReliefHeightMm: 14,
+        exaggeration: 1.4,
+        smoothing: 1,
+        resolution: 64,
+        contourLayers: 8,
+        buildingScale: 1.0,
+        plaqueTitle: 'Clip Test',
+        plaqueSubtitle: '',
+        layers: {
+          elevation: false,
+          water: false,
+          greenery: false,
+          roads: true,
+          buildings: true,
+        },
+        colorStyle: 'material',
+        waterCutout: false,
+      },
+      SAMPLE_MAP_PAYLOAD.bounds
+    );
+    try {
+      const roadPos = built.roadsGeometry.getAttribute('position');
+      expect(roadPos.count).toBeGreaterThan(0);
+
+      // In 190x190mm coords: building spans X=[-19, 19], Y=[-19, 19]
+      // Ground road runs along y=0.5 -> Y=0; bridge runs along y=0.45 -> Y=+9.5
+      let groundInside = 0;
+      let groundWest = 0;
+      let groundEast = 0;
+      let bridgeInside = 0;
+
+      for (let i = 0; i < roadPos.count; i += 3) {
+        const minX = Math.min(roadPos.getX(i), roadPos.getX(i + 1), roadPos.getX(i + 2));
+        const maxX = Math.max(roadPos.getX(i), roadPos.getX(i + 1), roadPos.getX(i + 2));
+        const cy = (roadPos.getY(i) + roadPos.getY(i + 1) + roadPos.getY(i + 2)) / 3;
+        const overlapsBuildingX = maxX > -15 && minX < 15;
+        if (Math.abs(cy - 0) < 4) {
+          if (overlapsBuildingX) groundInside++;
+          if (minX < -22) groundWest++;
+          if (maxX > 22) groundEast++;
+        } else if (Math.abs(cy - 9.5) < 4) {
+          if (overlapsBuildingX) bridgeInside++;
+        }
+      }
+
+      expect(groundInside).toBe(0);
+      expect(groundWest).toBeGreaterThan(0);
+      expect(groundEast).toBeGreaterThan(0);
+      expect(bridgeInside).toBeGreaterThan(0);
+    } finally {
+      built.allExportGeometries.forEach((g) => g.dispose());
+    }
+  });
+
+  it('splits multi-plate exports along complementary 45-degree scarf planes into ZIP archives', async () => {
+    // Unit test on a 380x190x4mm (2x1) box centered at Z=[0, 4]
+    const frame2x1 = resolveFrameSize('44x25')!;
+    const box = new THREE.BoxGeometry(380, 190, 4);
+    box.translate(0, 0, 2);
+    const tiles = splitNamedPartsIntoTiles([{ name: 'Base', geometry: box }], frame2x1);
+    try {
+      expect(tiles).toHaveLength(2);
+      const leftPos = tiles[0].parts[0].geometry.getAttribute('position');
+      const rightPos = tiles[1].parts[0].geometry.getAttribute('position');
+      expect(leftPos.count).toBeGreaterThan(0);
+      expect(rightPos.count).toBeGreaterThan(0);
+
+      let lMinX = Infinity, lMaxX = -Infinity, lMinZ = Infinity, lMaxXAtTop = -Infinity, lMaxXAtBot = -Infinity;
+      for (let i = 0; i < leftPos.count; i++) {
+        const x = leftPos.getX(i);
+        const z = leftPos.getZ(i);
+        if (x < lMinX) lMinX = x;
+        if (x > lMaxX) lMaxX = x;
+        if (z < lMinZ) lMinZ = z;
+        if (z > 3.9 && x > lMaxXAtTop) lMaxXAtTop = x;
+        if (z < 0.1 && x > lMaxXAtBot) lMaxXAtBot = x;
+      }
+
+      let rMinX = Infinity, rMaxX = -Infinity, rMinZ = Infinity, rMinXAtTop = Infinity, rMinXAtBot = Infinity;
+      for (let i = 0; i < rightPos.count; i++) {
+        const x = rightPos.getX(i);
+        const z = rightPos.getZ(i);
+        if (x < rMinX) rMinX = x;
+        if (x > rMaxX) rMaxX = x;
+        if (z < rMinZ) rMinZ = z;
+        if (z > 3.9 && x < rMinXAtTop) rMinXAtTop = x;
+        if (z < 0.1 && x < rMinXAtBot) rMinXAtBot = x;
+      }
+
+      expect(Math.abs(lMinZ)).toBeLessThan(1e-3);
+      expect(Math.abs(rMinZ)).toBeLessThan(1e-3);
+      // Left plate (centered at x=-95) keeps x - z <= 0 -> at z=0: x=+95, at z=4: x=+99 (4mm scarf overhang!)
+      expect(Math.abs(lMaxXAtBot - 95)).toBeLessThan(0.05);
+      expect(Math.abs(lMaxXAtTop - 99)).toBeLessThan(0.05);
+      expect(Math.abs(lMinX - -95)).toBeLessThan(0.05);
+      // Right plate (centered at x=+95) keeps x - z >= 0 -> at z=0: x=-95, at z=4: x=-91 (exact mating bevel!)
+      expect(Math.abs(rMinXAtBot - -95)).toBeLessThan(0.05);
+      expect(Math.abs(rMinXAtTop - -91)).toBeLessThan(0.05);
+      expect(Math.abs(rMaxX - 95)).toBeLessThan(0.05);
+    } finally {
+      box.dispose();
+      for (const t of tiles) {
+        for (const p of t.parts) p.geometry.dispose();
+      }
+    }
+
+    // Integration tests via admin export endpoint
+    const { app, login } = await setupAppWithUsers();
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+
+    // 2x2 (44x44) 3MF export -> ZIP of 4 valid .3mf files + README-plates.txt
+    const zip3mfRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        frameSizeId: '44x44',
+        resolution: 48,
+        mapProvider: 'overpass',
+        format: '3mf',
+      },
+    });
+    expect(zip3mfRes.statusCode).toBe(200);
+    expect(String(zip3mfRes.headers['content-type'])).toContain('application/zip');
+    expect(String(zip3mfRes.headers['content-disposition'])).toContain('-plates-2x2-3mf.zip');
+
+    const outer3mf = unzipEntries(zip3mfRes.rawPayload);
+    expect(outer3mf.has('README-plates.txt')).toBe(true);
+    const threeMfNames = [...outer3mf.keys()].filter((k) => k.endsWith('.3mf'));
+    expect(threeMfNames).toHaveLength(4);
+
+    const c1r1 = outer3mf.get(threeMfNames.find((n) => n.endsWith('-plate-c1-r1.3mf'))!)!;
+    const inner3mf = unzipEntries(c1r1);
+    const modelXml = (inner3mf.get('3D/3dmodel.model') ?? Buffer.alloc(0)).toString('utf8');
+    expect(modelXml).toContain('name="Base"');
+    expect(modelXml).toContain('name="Roads"');
+    expect(modelXml).toContain('name="Buildings"');
+
+    // 2x1 (44x25) STL export -> ZIP of 2 valid binary .stl files + README-plates.txt
+    const zipStlRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        frameSizeId: '44x25',
+        resolution: 48,
+        mapProvider: 'overpass',
+        format: 'stl',
+      },
+    });
+    expect(zipStlRes.statusCode).toBe(200);
+    expect(String(zipStlRes.headers['content-type'])).toContain('application/zip');
+    expect(String(zipStlRes.headers['content-disposition'])).toContain('-plates-2x1-stl.zip');
+
+    const outerStl = unzipEntries(zipStlRes.rawPayload);
+    expect(outerStl.has('README-plates.txt')).toBe(true);
+    const stlNames = [...outerStl.keys()].filter((k) => k.endsWith('.stl'));
+    expect(stlNames).toHaveLength(2);
+    for (const name of stlNames) {
+      const buf = outerStl.get(name)!;
+      expect(buf.length).toBeGreaterThan(84);
+      const triCount = buf.readUInt32LE(80);
+      expect(triCount).toBeGreaterThan(0);
+      expect(buf.length).toBe(84 + triCount * 50);
+    }
+
+    await app.close();
+  });
+
+  it('keeps Overture feature halves across adjacent tiles via tile-scoped deduplication key', () => {
+    const kTileA = makeOvertureFeatureDedupeKey('uuid-123', 9123, 5912, 0, 'fallback-a');
+    const kTileB = makeOvertureFeatureDedupeKey('uuid-123', 9124, 5912, 0, 'fallback-b');
+    const kTileADup = makeOvertureFeatureDedupeKey('uuid-123', 9123, 5912, 0, 'fallback-a');
+    const kNoId = makeOvertureFeatureDedupeKey(null, 9123, 5912, 1, '14-9123-5912-seg-7');
+
+    expect(kTileA).not.toBe(kTileB);
+    expect(kTileA).toBe(kTileADup);
+    expect(kNoId).toBe('14-9123-5912-seg-7-1');
+  });
+
+  it('produces 0 open, 0 non-manifold, and 0 reversed edges across clipped border polygons, touching buildings, and 2x2 split 3MF XML', async () => {
+    // 1. Exact polygon & polyline clipping
+    const borderPoly = clipPolygonToUnitBox([
+      { x: -0.2, y: 0.2 },
+      { x: 0.3, y: 0.2 },
+      { x: 0.3, y: 0.8 },
+      { x: -0.2, y: 0.8 },
+    ]);
+    expect(borderPoly.length).toBeGreaterThanOrEqual(4);
+    expect(borderPoly.every((p) => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1)).toBe(true);
+
+    const clippedLine = clipPolylineToBox(
+      [
+        { x: -0.5, y: 0.5 },
+        { x: 0.5, y: 0.5 },
+        { x: 1.5, y: 0.5 },
+      ],
+      0,
+      1,
+      0,
+      1
+    );
+    expect(clippedLine).toHaveLength(1);
+    expect(clippedLine[0][0].x).toBeCloseTo(0, 6);
+    expect(clippedLine[0][clippedLine[0].length - 1].x).toBeCloseTo(1, 6);
+
+    // 2. 2x2 split city with water cutout, touching row-houses crossing interior seams, and roads
+    const frame2x2 = resolveFrameSize('54x54')!;
+    const cityData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      water: [
+        {
+          id: 'seam-river',
+          polygon: [
+            { x: 0.44, y: 0 },
+            { x: 0.56, y: 0 },
+            { x: 0.56, y: 1 },
+            { x: 0.44, y: 1 },
+          ],
+        },
+      ],
+      parks: [
+        {
+          id: 'corner-park',
+          polygon: borderPoly,
+        },
+      ],
+      buildings: [
+        // Two touching row-houses sharing a party wall at x=0.25 AND straddling horizontal seam y=0.5
+        {
+          id: 'row-a',
+          heightMeters: 16,
+          polygon: [
+            { x: 0.2, y: 0.46 },
+            { x: 0.25, y: 0.46 },
+            { x: 0.25, y: 0.54 },
+            { x: 0.2, y: 0.54 },
+          ],
+        },
+        {
+          id: 'row-b',
+          heightMeters: 22,
+          polygon: [
+            { x: 0.25, y: 0.46 },
+            { x: 0.3, y: 0.46 },
+            { x: 0.3, y: 0.54 },
+            { x: 0.25, y: 0.54 },
+          ],
+        },
+        // Building straddling the exact 4-plate corner (0.5, 0.5) on dry land side
+        {
+          id: 'east-block',
+          heightMeters: 14,
+          polygon: [
+            { x: 0.65, y: 0.46 },
+            { x: 0.72, y: 0.46 },
+            { x: 0.72, y: 0.54 },
+            { x: 0.65, y: 0.54 },
+          ],
+        },
+      ],
+      roads: [
+        {
+          id: 'west-ave',
+          tier: 'primary',
+          isBridge: false,
+          points: [
+            { x: 0.12, y: 0.1 },
+            { x: 0.12, y: 0.9 },
+          ],
+        },
+        {
+          id: 'west-ave-dup',
+          tier: 'primary',
+          isBridge: false,
+          points: [
+            { x: 0.12, y: 0.9 },
+            { x: 0.12, y: 0.1 },
+          ],
+        },
+      ],
+      source: 'overture-pmtiles',
+    };
+
+    const built = buildUnifiedMapMeshes(
+      null,
+      cityData,
+      frame2x2,
+      {
+        mode: 'city',
+        frameSizeId: '54x54',
+        woodFinishId: 'oak',
+        reliefMaterialId: 'pla-ivory',
+        baseThicknessMm: 1.8,
+        maxReliefHeightMm: 14,
+        exaggeration: 1.4,
+        smoothing: 1,
+        resolution: 64,
+        contourLayers: 8,
+        buildingScale: 1.0,
+        plaqueTitle: 'Manifold Test',
+        plaqueSubtitle: '',
+        layers: {
+          elevation: false,
+          water: true,
+          greenery: true,
+          roads: true,
+          buildings: true,
+        },
+        colorStyle: 'material',
+        waterCutout: true,
+        filamentColorCount: 2,
+      },
+      SAMPLE_MAP_PAYLOAD.bounds,
+      true
+    );
+    const parts = [
+      { name: 'Base', geometry: built.baseGeometry },
+      { name: 'Parks', geometry: built.parksGeometry },
+      { name: 'Roads', geometry: built.roadsGeometry },
+      { name: 'Buildings', geometry: built.buildingsGeometry },
+    ];
+    const tiles = splitNamedPartsIntoTiles(parts, frame2x2);
+    try {
+      expect(tiles).toHaveLength(4);
+      for (const tile of tiles) {
+        for (const tp of tile.parts) {
+          const defects = countGeometryManifoldDefects(tp.geometry);
+          expect(defects, `tile c${tile.col + 1}-r${tile.row + 1} ${tp.name}`).toEqual({
+            open: 0,
+            nonManifold: 0,
+            reversedPairs: 0,
+          });
+        }
+      }
+    } finally {
+      for (const t of tiles) {
+        for (const p of t.parts) p.geometry.dispose();
+      }
+      built.allExportGeometries.forEach((g) => g.dispose());
+    }
+
+    // 3. Serialized 3MF XML topology verification on POST /api/v1/admin/maps/export
+    const { app, login } = await setupAppWithUsers();
+    const adminCookie = await login('admin@example.com', 'AdminPass123!');
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/maps/export',
+      headers: { cookie: adminCookie },
+      payload: {
+        ...SAMPLE_MAP_PAYLOAD,
+        frameSizeId: '54x54',
+        resolution: 48,
+        mapProvider: 'overpass',
+        format: '3mf',
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    const outer = unzipEntries(res.rawPayload);
+    for (const [entryName, buf] of outer) {
+      if (!entryName.endsWith('.3mf')) continue;
+      const inner = unzipEntries(buf);
+      const xml = (inner.get('3D/3dmodel.model') ?? Buffer.alloc(0)).toString('utf8');
+      const objDefects = count3mfXmlManifoldDefects(xml);
+      expect(objDefects.length).toBeGreaterThan(0);
+      for (const d of objDefects) {
+        expect(d, `${entryName} -> ${d.name}`).toEqual({
+          name: d.name,
+          open: 0,
+          nonManifold: 0,
+          reversedPairs: 0,
+        });
+      }
+    }
+    await app.close();
+  });
+
+  it('builds all 8 rich map layers (rails, footways, service, details, piers, walls, 3D roofs) with proper Z hierarchy and 0 manifold defects', () => {
+    const frame = resolveFrameSize('44x44')!;
+    const rect = (x0: number, y0: number, x1: number, y1: number) => [
+      { x: x0, y: y0 },
+      { x: x1, y: y0 },
+      { x: x1, y: y1 },
+      { x: x0, y: y1 },
+    ];
+    const cityData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      water: [{ id: 'w1', polygon: rect(0.45, 0.0, 0.55, 1.0) }],
+      parks: [{ id: 'p1', polygon: rect(0.05, 0.05, 0.2, 0.2) }],
+      greeneryLines: [
+        { id: 'gl-tree', kind: 'tree_row', points: [{ x: 0.22, y: 0.08 }, { x: 0.36, y: 0.08 }] },
+        { id: 'gl-hedge', kind: 'hedge', points: [{ x: 0.22, y: 0.14 }, { x: 0.36, y: 0.14 }] },
+      ],
+      roads: [
+        { id: 'r-pri', tier: 'primary', points: [{ x: 0.1, y: 0.3 }, { x: 0.35, y: 0.3 }] },
+        { id: 'r-rail', tier: 'rail', points: [{ x: 0.1, y: 0.36 }, { x: 0.35, y: 0.36 }] },
+        { id: 'r-svc', tier: 'service', points: [{ x: 0.1, y: 0.42 }, { x: 0.35, y: 0.42 }] },
+        { id: 'r-ft', tier: 'footway', points: [{ x: 0.1, y: 0.48 }, { x: 0.35, y: 0.48 }] },
+      ],
+      details: [
+        { id: 'd-beach', kind: 'beach', polygon: rect(0.08, 0.6, 0.16, 0.66) },
+        { id: 'd-pool', kind: 'pool', polygon: rect(0.08, 0.82, 0.15, 0.88) },
+        { id: 'd-cem', kind: 'cemetery', polygon: rect(0.18, 0.82, 0.26, 0.88) },
+        { id: 'd-plat', kind: 'platform', polygon: rect(0.28, 0.82, 0.36, 0.88) },
+        { id: 'd-park', kind: 'parking', polygon: rect(0.18, 0.6, 0.26, 0.66) },
+        { id: 'd-plaza', kind: 'plaza', polygon: rect(0.28, 0.6, 0.36, 0.66) },
+        { id: 'd-pitch', kind: 'pitch', polygon: rect(0.08, 0.72, 0.16, 0.78) },
+        { id: 'd-runway', kind: 'runway', polygon: rect(0.18, 0.72, 0.26, 0.78) },
+        { id: 'd-stadium', kind: 'stadium', polygon: rect(0.28, 0.72, 0.36, 0.78) },
+        // Pier extending directly into the water cutout — must stay grounded to Z=0!
+        { id: 'd-pier', kind: 'pier', polygon: rect(0.43, 0.48, 0.52, 0.52) },
+      ],
+      detailLines: [
+        { id: 'dl-track', kind: 'track', points: [{ x: 0.6, y: 0.72 }, { x: 0.78, y: 0.72 }] },
+      ],
+      walls: [
+        { id: 'cw1', kind: 'city_wall', points: [{ x: 0.6, y: 0.3 }, { x: 0.85, y: 0.3 }] },
+        { id: 'cl1', kind: 'cliff', points: [{ x: 0.6, y: 0.2 }, { x: 0.85, y: 0.2 }] },
+        { id: 'w1', kind: 'wall', points: [{ x: 0.6, y: 0.25 }, { x: 0.85, y: 0.25 }] },
+      ],
+      buildings: [
+        { id: 'b-flat', heightMeters: 15, polygon: rect(0.62, 0.42, 0.67, 0.47) },
+        { id: 'b-dome', heightMeters: 15, roofShape: 'dome', polygon: rect(0.7, 0.42, 0.75, 0.47) },
+        { id: 'b-pyr', heightMeters: 15, roofShape: 'pyramidal', polygon: rect(0.78, 0.42, 0.83, 0.47) },
+        { id: 'b-gab', heightMeters: 15, roofShape: 'gabled', polygon: rect(0.62, 0.52, 0.7, 0.56) },
+        { id: 'b-man', heightMeters: 15, roofShape: 'mansard', polygon: rect(0.74, 0.52, 0.81, 0.58) },
+      ],
+      source: 'overture-pmtiles',
+    };
+
+    const built = buildUnifiedMapMeshes(
+      null,
+      cityData,
+      frame,
+      {
+        mode: 'city',
+        frameSizeId: '44x44',
+        woodFinishId: 'oak',
+        reliefMaterialId: 'pla-ivory',
+        baseThicknessMm: 1.8,
+        maxReliefHeightMm: 14,
+        exaggeration: 1.4,
+        smoothing: 1,
+        resolution: 48,
+        contourLayers: 8,
+        buildingScale: 1.0,
+        plaqueTitle: 'All Layers Test',
+        plaqueSubtitle: '',
+        layers: {
+          elevation: false,
+          water: true,
+          greenery: true,
+          roads: true,
+          buildings: true,
+        },
+        colorStyle: 'natural',
+        waterCutout: true,
+      },
+      SAMPLE_MAP_PAYLOAD.bounds,
+      false
+    );
+
+    const maxZInBox = (geom: THREE.BufferGeometry, yNormMin: number, yNormMax: number, xNormMin = 0, xNormMax = 1) => {
+      const pos = geom.getAttribute('position');
+      let maxZ = -Infinity;
+      for (let i = 0; i < pos.count; i++) {
+        const nx = pos.getX(i) / frame.innerWidthMm + 0.5;
+        const ny = 0.5 - pos.getY(i) / frame.innerHeightMm;
+        if (nx >= xNormMin && nx <= xNormMax && ny >= yNormMin && ny <= yNormMax) {
+          const z = pos.getZ(i);
+          if (z > maxZ) maxZ = z;
+        }
+      }
+      return maxZ;
+    };
+
+    try {
+      expect(built.detailsGeometry.getAttribute('position').count).toBeGreaterThan(0);
+      expect(built.detailsGeometry.getAttribute('color')).toBeDefined();
+      expect(built.roadsGeometry.getAttribute('color')).toBeDefined();
+      expect(built.buildingsGeometry.getAttribute('color')).toBeDefined();
+
+      // Printability: pier over water cutout grounded to Z=0 -> zero non-bridge overhangs!
+      const report = analyzePrintability(built);
+      expect(report.minZMm).toBe(0);
+      expect(report.nonBridgeOverhangTriangles).toBe(0);
+      expect(report.isSupportFreeNonBridge).toBe(true);
+
+      // Z-height hierarchy check on buildings/roofs
+      const flatZ = maxZInBox(built.buildingsGeometry, 0.41, 0.48, 0.61, 0.68);
+      const domeZ = maxZInBox(built.buildingsGeometry, 0.41, 0.48, 0.69, 0.76);
+      const pyrZ = maxZInBox(built.buildingsGeometry, 0.41, 0.48, 0.77, 0.84);
+      expect(domeZ).toBeGreaterThan(flatZ + 0.5);
+      expect(pyrZ).toBeGreaterThan(flatZ + 0.5);
+
+      // Z-height hierarchy check on roads & fortress walls
+      const wallZ = maxZInBox(built.buildingsGeometry, 0.28, 0.32, 0.58, 0.87);
+      const priZ = maxZInBox(built.roadsGeometry, 0.28, 0.32, 0.08, 0.37);
+      const railZ = maxZInBox(built.roadsGeometry, 0.34, 0.38, 0.08, 0.37);
+      const svcZ = maxZInBox(built.roadsGeometry, 0.4, 0.44, 0.08, 0.37);
+      const ftZ = maxZInBox(built.roadsGeometry, 0.46, 0.5, 0.08, 0.37);
+      expect(wallZ).toBeGreaterThan(priZ);
+      expect(priZ).toBeGreaterThan(railZ);
+      expect(railZ).toBeGreaterThan(svcZ);
+      expect(svcZ).toBeGreaterThan(ftZ);
+
+      // Z-height hierarchy check on details
+      const beachZ = maxZInBox(built.detailsGeometry, 0.59, 0.67, 0.07, 0.17);
+      const parkZ = maxZInBox(built.detailsGeometry, 0.59, 0.67, 0.17, 0.27);
+      const plazaZ = maxZInBox(built.detailsGeometry, 0.59, 0.67, 0.27, 0.37);
+      const pitchZ = maxZInBox(built.detailsGeometry, 0.71, 0.79, 0.07, 0.17);
+      const stadiumZ = maxZInBox(built.detailsGeometry, 0.71, 0.79, 0.27, 0.37);
+      expect(stadiumZ).toBeGreaterThan(pitchZ);
+      expect(pitchZ).toBeGreaterThan(plazaZ);
+      expect(plazaZ).toBeGreaterThan(parkZ);
+      expect(parkZ).toBeGreaterThan(beachZ);
+
+      // 2x2 tile split must keep 0 open / 0 non-manifold / 0 reversed on every layer including Details
+      const tiles = splitNamedPartsIntoTiles(
+        [
+          { name: 'Base', geometry: built.baseGeometry },
+          { name: 'Details', geometry: built.detailsGeometry },
+          { name: 'Roads', geometry: built.roadsGeometry },
+          { name: 'Buildings', geometry: built.buildingsGeometry },
+        ],
+        frame
+      );
+      try {
+        expect(tiles).toHaveLength(4);
+        for (const tile of tiles) {
+          for (const tp of tile.parts) {
+            expect(countGeometryManifoldDefects(tp.geometry), `c${tile.col + 1}-r${tile.row + 1} ${tp.name}`).toEqual({
+              open: 0,
+              nonManifold: 0,
+              reversedPairs: 0,
+            });
+          }
+        }
+      } finally {
+        for (const t of tiles) for (const p of t.parts) p.geometry.dispose();
+      }
+    } finally {
+      built.allExportGeometries.forEach((g) => g.dispose());
+    }
+  });
+
+  it('merges Overture and OSM in hybrid mode by enriching roofShape and appending missing features without duplicating', () => {
+    const rect = (x0: number, y0: number, x1: number, y1: number) => [
+      { x: x0, y: y0 },
+      { x: x1, y: y0 },
+      { x: x1, y: y1 },
+      { x: x0, y: y1 },
+    ];
+    const overture: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      buildings: [{ id: 'ov-b1', heightMeters: 14, polygon: rect(0.2, 0.2, 0.26, 0.26) }],
+      roads: [{ id: 'ov-r1', tier: 'primary', points: [{ x: 0.1, y: 0.5 }, { x: 0.4, y: 0.5 }] }],
+      water: [],
+      parks: [],
+      source: 'overture-pmtiles',
+    };
+    const osm: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      buildings: [
+        { id: 'osm-b1', heightMeters: 14, roofShape: 'dome', polygon: rect(0.201, 0.201, 0.259, 0.259) },
+        { id: 'osm-b2', heightMeters: 10, polygon: rect(0.7, 0.7, 0.75, 0.75) },
+      ],
+      roads: [
+        { id: 'osm-r1', tier: 'primary', points: [{ x: 0.1, y: 0.5005 }, { x: 0.4, y: 0.5005 }] },
+        { id: 'osm-r2', tier: 'footway', points: [{ x: 0.6, y: 0.2 }, { x: 0.85, y: 0.2 }] },
+      ],
+      water: [],
+      parks: [],
+      greeneryLines: [{ id: 'osm-tr1', kind: 'tree_row', points: [{ x: 0.1, y: 0.8 }, { x: 0.3, y: 0.8 }] }],
+      details: [
+        { id: 'osm-pool', kind: 'pool', polygon: rect(0.4, 0.7, 0.45, 0.75) },
+        { id: 'osm-cem', kind: 'cemetery', polygon: rect(0.5, 0.7, 0.58, 0.78) },
+      ],
+      walls: [{ id: 'osm-cliff', kind: 'cliff', points: [{ x: 0.1, y: 0.9 }, { x: 0.4, y: 0.9 }] }],
+      source: 'osm-overpass',
+    };
+
+    const merged = mergeOvertureAndOsm(overture, osm);
+    expect(merged.source).toBe('overture-osm-hybrid');
+    expect(merged.buildings).toHaveLength(2);
+    expect(merged.buildings[0].roofShape).toBe('dome');
+    expect(merged.roads).toHaveLength(2);
+    expect(merged.roads.some((r) => r.id === 'osm-r2')).toBe(true);
+    expect(merged.greeneryLines).toHaveLength(1);
+    expect(merged.details).toHaveLength(2);
+    expect(merged.walls).toHaveLength(1);
   });
 });

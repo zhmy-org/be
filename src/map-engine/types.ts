@@ -1,5 +1,7 @@
 export type MapMode = 'terrain' | 'city';
+export type MapProvider = 'hybrid' | 'overpass' | 'overture';
 export type ColorStyle = 'material' | 'natural';
+export type FilamentColorCount = 1 | 2 | 3 | 4;
 export type MarkerIconId = 'pin' | 'home' | 'heart' | 'star' | 'flag' | 'anchor';
 export type MarkerMount = 'socket' | 'raised';
 
@@ -95,6 +97,11 @@ export interface FabricationSettings {
   customPlatesX?: number;
   customPlatesY?: number;
   markerMount?: MarkerMount;
+  mapProvider?: MapProvider;
+  filamentColorCount?: FilamentColorCount;
+  roadColorHex?: string;
+  buildingColorHex?: string;
+  greeneryColorHex?: string;
 }
 
 export interface TerrainGrid {
@@ -112,17 +119,31 @@ export interface NormalizedPoint {
   y: number;
 }
 
+export type BuildingRoofShape =
+  | 'flat'
+  | 'gabled'
+  | 'hipped'
+  | 'half_hipped'
+  | 'pyramidal'
+  | 'dome'
+  | 'mansard'
+  | 'round'
+  | 'onion'
+  | 'conical'
+  | 'saltbox';
+
 export interface CityBuilding {
   id: string;
   polygon: NormalizedPoint[];
   holes?: NormalizedPoint[][];
   heightMeters: number;
+  roofShape?: BuildingRoofShape;
 }
 
 export interface CityRoad {
   id: string;
   points: NormalizedPoint[];
-  tier: 'motorway' | 'primary' | 'secondary' | 'residential';
+  tier: 'motorway' | 'primary' | 'secondary' | 'residential' | 'rail' | 'service' | 'footway';
   isBridge?: boolean;
 }
 
@@ -130,6 +151,43 @@ export interface CityPolygon {
   id: string;
   polygon: NormalizedPoint[];
   holes?: NormalizedPoint[][];
+}
+
+export type CityDetailKind =
+  | 'beach'
+  | 'pool'
+  | 'cemetery'
+  | 'parking'
+  | 'plaza'
+  | 'pitch'
+  | 'platform'
+  | 'stadium'
+  | 'pier'
+  | 'runway';
+
+export interface CityDetailPolygon {
+  id: string;
+  polygon: NormalizedPoint[];
+  holes?: NormalizedPoint[][];
+  kind: CityDetailKind;
+}
+
+export interface CityDetailLine {
+  id: string;
+  points: NormalizedPoint[];
+  kind: 'track' | 'pier' | 'runway';
+}
+
+export interface CityWall {
+  id: string;
+  points: NormalizedPoint[];
+  kind: 'city_wall' | 'retaining_wall' | 'wall' | 'cliff';
+}
+
+export interface CityGreeneryLine {
+  id: string;
+  points: NormalizedPoint[];
+  kind: 'tree_row' | 'hedge';
 }
 
 export interface CityWaterway {
@@ -146,7 +204,11 @@ export interface CityData {
   water: CityPolygon[];
   waterLines?: CityWaterway[];
   parks: CityPolygon[];
-  source: 'osm-overpass' | 'procedural-fallback';
+  greeneryLines?: CityGreeneryLine[];
+  details?: CityDetailPolygon[];
+  detailLines?: CityDetailLine[];
+  walls?: CityWall[];
+  source: 'osm-overpass' | 'overture-pmtiles' | 'overture-osm-hybrid' | 'procedural-fallback';
 }
 
 /**
@@ -185,6 +247,7 @@ export interface Tier1PreviewResponse {
     base: Tier1PreviewLayer;
     water: Tier1PreviewLayer;
     parks: Tier1PreviewLayer;
+    details?: Tier1PreviewLayer;
     roads: Tier1PreviewLayer;
     buildings: Tier1PreviewLayer;
     markers: Tier1PreviewLayer;
