@@ -1,7 +1,7 @@
 export type MapMode = 'terrain' | 'city';
 export type MapProvider = 'overpass' | 'overture';
 export type ColorStyle = 'material' | 'natural';
-export type FilamentColorCount = 1 | 2 | 3;
+export type FilamentColorCount = 1 | 2 | 3 | 4;
 export type MarkerIconId = 'pin' | 'home' | 'heart' | 'star' | 'flag' | 'anchor';
 export type MarkerMount = 'socket' | 'raised';
 
@@ -101,6 +101,7 @@ export interface FabricationSettings {
   filamentColorCount?: FilamentColorCount;
   roadColorHex?: string;
   buildingColorHex?: string;
+  greeneryColorHex?: string;
 }
 
 export interface TerrainGrid {

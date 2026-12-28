@@ -1350,9 +1350,10 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       payload: {
         ...SAMPLE_MAP_PAYLOAD,
         colorStyle: 'material',
-        filamentColorCount: 3,
+        filamentColorCount: 4,
         roadColorHex: '#cfa247',
         buildingColorHex: '#f4f1ea',
+        greeneryColorHex: '#395744',
         baseThicknessMm: 1.6,
         buildingScale: 1.0,
         mapProvider: 'overpass',
@@ -1385,12 +1386,14 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     expect(modelXml).toContain('<basematerials id="200">');
     expect(modelXml).toContain('#CFA247FF');
     expect(modelXml).toContain('#F4F1EAFF');
+    expect(modelXml).toContain('#395744FF');
     expect(modelXml).toContain('name="Base"');
+    expect(modelXml).toContain('name="Parks"');
     expect(modelXml).toContain('name="Roads"');
     expect(modelXml).toContain('name="Buildings"');
     expect(modelXml).toContain('<components>');
 
-    // Verify Job Sheet JSON reflects selected 3-color filament assignments
+    // Verify Job Sheet JSON reflects selected 4-color filament assignments
     const jsonRes = await app.inject({
       method: 'POST',
       url: '/api/v1/admin/maps/export',
@@ -1398,20 +1401,27 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       payload: {
         ...SAMPLE_MAP_PAYLOAD,
         colorStyle: 'material',
-        filamentColorCount: 3,
+        filamentColorCount: 4,
         roadColorHex: '#cfa247',
         buildingColorHex: '#f4f1ea',
+        greeneryColorHex: '#395744',
         format: 'json',
       },
     });
     expect(jsonRes.statusCode).toBe(200);
     const jsonSpec = jsonRes.json() as {
-      filamentColors: { count: number; roadHex: string; buildingHex: string };
+      filamentColors: {
+        count: number;
+        roadHex: string;
+        buildingHex: string;
+        greeneryHex: string;
+      };
     };
     expect(jsonSpec.filamentColors).toMatchObject({
-      count: 3,
+      count: 4,
       roadHex: '#cfa247',
       buildingHex: '#f4f1ea',
+      greeneryHex: '#395744',
     });
 
     // Verify thin 1.8mm base single-color STL remains grounded & support-free

@@ -117,9 +117,10 @@ const mapRequestSchema = z.object({
   customPlatesY: z.number().int().min(1).max(8).optional(),
   markerMount: z.enum(['socket', 'raised']).default('socket'),
   mapProvider: z.enum(['overpass', 'overture']).default('overture'),
-  filamentColorCount: z.union([z.literal(1), z.literal(2), z.literal(3)]).default(1),
+  filamentColorCount: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]).default(1),
   roadColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   buildingColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  greeneryColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
 });
 
 const exportRequestSchema = mapRequestSchema.extend({
@@ -370,6 +371,7 @@ export async function registerMapRoutes(
         filamentColorCount: data.filamentColorCount,
         roadColorHex: data.roadColorHex,
         buildingColorHex: data.buildingColorHex,
+        greeneryColorHex: data.greeneryColorHex,
       };
 
       const previewKey = buildPreviewCacheKey(data.bounds, settings, opts.offlineMapFallback);
@@ -447,6 +449,7 @@ export async function registerMapRoutes(
         filamentColorCount: data.filamentColorCount,
         roadColorHex: data.roadColorHex,
         buildingColorHex: data.buildingColorHex,
+        greeneryColorHex: data.greeneryColorHex,
       };
 
       const aspectRatio = frame.innerWidthMm / frame.innerHeightMm;
@@ -519,6 +522,7 @@ export async function registerMapRoutes(
         filamentColorCount: data.filamentColorCount,
         roadColorHex: data.roadColorHex,
         buildingColorHex: data.buildingColorHex,
+        greeneryColorHex: data.greeneryColorHex,
       };
 
       const slug = slugifyFilename(settings.plaqueTitle || 'zmi-map');
@@ -586,6 +590,7 @@ export async function registerMapRoutes(
           const fc = settings.filamentColorCount ?? 1;
           const roadHex = fc >= 2 ? (settings.roadColorHex ?? material.roadHex) : material.hex;
           const bldgHex = fc >= 3 ? (settings.buildingColorHex ?? material.hex) : material.hex;
+          const parkHex = fc >= 4 ? (settings.greeneryColorHex ?? material.parkHex) : material.hex;
           const isNat = settings.colorStyle === 'natural';
           const parts: ThreeMfPart[] = [
             { name: 'Base', geometry: built.baseGeometry, colorHex: material.hex },
@@ -597,7 +602,7 @@ export async function registerMapRoutes(
             {
               name: 'Parks',
               geometry: built.parksGeometry,
-              colorHex: isNat ? '#5a8f54' : material.hex,
+              colorHex: isNat ? '#5a8f54' : parkHex,
             },
             {
               name: 'Details',

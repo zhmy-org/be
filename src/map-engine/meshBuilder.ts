@@ -1803,17 +1803,32 @@ function buildUnifiedInternal(
   };
 
   const parkParts: THREE.BufferGeometry[] = [];
-  if (settings.layers.greenery && !hasElevation && cityData) {
+  if (
+    settings.layers.greenery &&
+    cityData &&
+    (!hasElevation || elevSpanM < 60 || settings.layers.buildings)
+  ) {
     for (const p of cityData.parks) {
       if (isCentroidInWater(p.polygon)) continue;
       if (isPolygonNearSocket(p.polygon)) continue;
+      let minZ = baseMm;
+      let maxZ = baseMm;
+      if (hasElevation) {
+        minZ = Infinity;
+        maxZ = -Infinity;
+        for (const pt of p.polygon) {
+          const z = sampleZ(pt.x, pt.y);
+          if (z < minZ) minZ = z;
+          if (z > maxZ) maxZ = z;
+        }
+      }
       const zBottom = openShell
-        ? baseMm - 0.1
+        ? Math.max(0.05, minZ - 0.3)
         : multiPartMode
-          ? Math.max(0.3, baseMm - 0.5)
+          ? Math.max(0.3, minZ - 0.5)
           : 0;
-      const depth =
-        openShell || multiPartMode ? Math.max(0.35, baseMm + 0.35 - zBottom) : baseMm + 0.35;
+      const topZ = (hasElevation ? maxZ * 0.65 + minZ * 0.35 : baseMm) + 0.35;
+      const depth = Math.max(0.35, topZ - zBottom);
       const g = createPolygonPrism(p.polygon, widthMm, heightMm, zBottom, depth);
       if (g) parkParts.push(g);
     }

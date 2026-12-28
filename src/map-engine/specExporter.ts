@@ -39,6 +39,10 @@ export function buildWorkshopJobSpec(params: {
         (settings.filamentColorCount ?? 1) >= 3
           ? (settings.buildingColorHex ?? material.hex)
           : material.hex,
+      greeneryHex:
+        (settings.filamentColorCount ?? 1) >= 4
+          ? (settings.greeneryColorHex ?? material.parkHex)
+          : material.hex,
     },
     waterCutout: settings.waterCutout,
     waterBackingNote:
