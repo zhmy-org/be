@@ -46,7 +46,7 @@ on:
       cors_origin:
         description: Comma-separated allowed CORS origins (optional for same-origin Firebase Hosting)
         required: false
-        default: 'https://zhmy.org,https://www.zhmy.org,https://radionica.zhmy.org,https://workshop.zhmy.org,https://zhmy-org.web.app,https://zhmy-org.firebaseapp.com'
+        default: 'https://zhmy.org,https://www.zhmy.org,https://radionica.zhmy.org,https://studio.zhmy.org,https://ucionica.zhmy.org,https://igraonica.zhmy.org,https://zhmy-org.web.app,https://zhmy-org.firebaseapp.com'
         type: string
 
   workflow_call:
@@ -143,15 +143,16 @@ jobs:
             AUTH_FLAG="--no-allow-unauthenticated"
           fi
 
-          ENV_VARS="NODE_ENV=production,HOST=0.0.0.0,TRUST_PROXY=true,COOKIE_SECURE=true,SESSION_COOKIE_NAME=__session,AUTH_STORE=${AUTH_STORE}"
+          ENV_VARS="^|^NODE_ENV=production|HOST=0.0.0.0|TRUST_PROXY=true|COOKIE_SECURE=true|SESSION_COOKIE_NAME=__session|AUTH_STORE=${AUTH_STORE}"
           if [[ -n "$CORS_ORIGIN" ]]; then
-            ENV_VARS="${ENV_VARS},CORS_ORIGIN=${CORS_ORIGIN}"
+            ENV_VARS="${ENV_VARS}|CORS_ORIGIN=${CORS_ORIGIN}"
           fi
           if [[ -n "$DATABASE_URL" ]]; then
-            ENV_VARS="${ENV_VARS},DATABASE_URL=${DATABASE_URL}"
+            ENV_VARS="${ENV_VARS}|DATABASE_URL=${DATABASE_URL}"
           fi
 
           gcloud run deploy "$SERVICE_NAME" \
+            --quiet \
             --source . \
             --region "$REGION" \
             --min-instances=0 \
