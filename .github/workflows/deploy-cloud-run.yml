@@ -46,7 +46,7 @@ on:
       cors_origin:
         description: Comma-separated allowed CORS origins (optional for same-origin Firebase Hosting)
         required: false
-        default: 'https://zhmy-workshop.org,https://www.zhmy-workshop.org,https://zhmy-workshop.web.app,https://zhmy-workshop.firebaseapp.com'
+        default: 'https://zhmy.org,https://www.zhmy.org,https://radionica.zhmy.org,https://workshop.zhmy.org,https://zhmy-org.web.app,https://zhmy-org.firebaseapp.com'
         type: string
 
   workflow_call:
@@ -123,7 +123,7 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
         with:
-          project_id: ${{ secrets.GCP_PROJECT_ID || 'zhmy-workshop' }}
+          project_id: ${{ secrets.GCP_PROJECT_ID || 'zhmy-org' }}
 
       - name: Deploy to Cloud Run
         env:

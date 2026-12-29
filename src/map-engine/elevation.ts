@@ -3,7 +3,7 @@ import { TtlCache } from './cache.js';
 import type { GeoBounds, TerrainGrid } from './types.js';
 
 const TILE_SIZE = 256;
-const USER_AGENT = 'zmi-radionica-be/0.1 (+https://github.com/zhmy-workshop)';
+const USER_AGENT = 'zmi-radionica-be/0.1 (+https://zhmy.org)';
 
 const tileCache = new TtlCache<PNG>(60 * 60 * 1000, 256);
 const gridCache = new TtlCache<TerrainGrid>(15 * 60 * 1000, 64);
