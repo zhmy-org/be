@@ -21,7 +21,7 @@ export function buildWorkshopJobSpec(params: {
   const mapScale = Math.round((dimsKm.widthKm * 1_000_000) / frame.innerWidthMm);
 
   const spec = {
-    workshop: 'žmi_radionica (zhmy_workshop)',
+    workshop: 'žmi_radionica (zhmy)',
     generatedAt: new Date().toISOString(),
     productType: 'framed-3d-map',
     mode: settings.mode,

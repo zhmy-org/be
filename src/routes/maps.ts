@@ -36,7 +36,7 @@ import type {
 
 export const MAX_BBOX_SPAN_DEG = 3.0;
 export const MAX_BBOX_SPAN_KM = 250;
-const NOMINATIM_USER_AGENT = 'zmi-radionica-be/0.1 (+https://github.com/zhmy-workshop)';
+const NOMINATIM_USER_AGENT = 'zmi-radionica-be/0.1 (+https://zhmy.org)';
 
 export interface SearchPlaceResult {
   displayName: string;

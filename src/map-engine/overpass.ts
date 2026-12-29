@@ -14,7 +14,7 @@ import type {
   NormalizedPoint,
 } from './types.js';
 
-const USER_AGENT = 'zmi-radionica-be/0.1 (+https://github.com/zhmy-workshop)';
+const USER_AGENT = 'zmi-radionica-be/0.1 (+https://zhmy.org)';
 
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
