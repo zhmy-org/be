@@ -21,12 +21,29 @@ export function buildWorkshopJobSpec(params: {
   const mapScale = Math.round((dimsKm.widthKm * 1_000_000) / frame.innerWidthMm);
 
   const spec = {
-    workshop: 'žmi_radionica (zhmy_workshop)',
+    workshop: 'žmi_radionica (zhmy)',
     generatedAt: new Date().toISOString(),
     productType: 'framed-3d-map',
     mode: settings.mode,
     layers: settings.layers,
     colorStyle: settings.colorStyle,
+    filamentColors: {
+      style: settings.colorStyle,
+      count: settings.colorStyle === 'natural' ? 'natural' : (settings.filamentColorCount ?? 1),
+      baseHex: material.hex,
+      roadHex:
+        (settings.filamentColorCount ?? 1) >= 2
+          ? (settings.roadColorHex ?? material.roadHex)
+          : material.hex,
+      buildingHex:
+        (settings.filamentColorCount ?? 1) >= 3
+          ? (settings.buildingColorHex ?? material.hex)
+          : material.hex,
+      greeneryHex:
+        (settings.filamentColorCount ?? 1) >= 4
+          ? (settings.greeneryColorHex ?? material.parkHex)
+          : material.hex,
+    },
     waterCutout: settings.waterCutout,
     waterBackingNote:
       settings.waterCutout && settings.layers.water

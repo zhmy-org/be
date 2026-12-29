@@ -176,4 +176,80 @@ describe('Auth, RBAC & security headers', () => {
 
     await app.close();
   });
+
+  it('exposes /api/v1/health with modules and private no-store cache headers', async () => {
+    const app = await buildApp({
+      config: { authStore: 'memory' },
+    });
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/v1/health',
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['cache-control']).toBe('private, no-store');
+    expect(res.json()).toEqual({
+      status: 'ok',
+      service: 'zhmy-be',
+      store: 'memory',
+      modules: ['auth', 'maps', 'orders'],
+    });
+
+    await app.close();
+  });
+
+  it('supports Firebase Hosting __session cookie round-trip auth with private no-store', async () => {
+    const app = await buildApp({
+      config: {
+        sessionCookieName: '__session',
+        cookieSecure: false,
+      },
+    });
+
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        email: 'firebase@example.com',
+        password: 'StrongPassword123!',
+        name: 'Firebase User',
+      },
+    });
+    expect(reg.statusCode).toBe(201);
+    expect(reg.headers['cache-control']).toBe('private, no-store');
+    const setCookieHeader = reg.headers['set-cookie'];
+    const rawCookie = Array.isArray(setCookieHeader) ? setCookieHeader[0] : String(setCookieHeader ?? '');
+    expect(rawCookie.startsWith('__session=')).toBe(true);
+    const cookiePair = rawCookie.split(';')[0];
+
+    const me = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { cookie: cookiePair },
+    });
+    expect(me.statusCode).toBe(200);
+    expect(me.headers['cache-control']).toBe('private, no-store');
+    expect(me.json().user.email).toBe('firebase@example.com');
+
+    const logout = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/logout',
+      headers: { cookie: cookiePair },
+    });
+    expect(logout.statusCode).toBe(204);
+    const logoutCookie = Array.isArray(logout.headers['set-cookie'])
+      ? logout.headers['set-cookie'][0]
+      : String(logout.headers['set-cookie'] ?? '');
+    expect(logoutCookie.startsWith('__session=')).toBe(true);
+
+    const meAfter = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { cookie: cookiePair },
+    });
+    expect(meAfter.statusCode).toBe(401);
+
+    await app.close();
+  });
 });

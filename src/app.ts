@@ -68,6 +68,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     timeWindow: '1 minute',
   });
 
+  app.addHook('onSend', async (request, reply, payload) => {
+    if (request.url.startsWith('/api/') && !reply.getHeader('cache-control')) {
+      reply.header('Cache-Control', 'private, no-store');
+    }
+    return payload;
+  });
+
   app.addHook('preHandler', createSessionHook(authRepo, config.sessionCookieName));
 
   // Periodically prune expired sessions (SIG-036)
@@ -80,11 +87,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       : null;
   cleanupTimer?.unref();
 
-  app.get('/health', async () => ({
+  const buildHealthPayload = () => ({
     status: 'ok',
     service: 'zhmy-be',
     store: config.authStore,
-  }));
+    modules: ['auth', 'maps', 'orders'],
+  });
+
+  app.get('/health', async () => buildHealthPayload());
+  app.get('/api/v1/health', async () => buildHealthPayload());
 
   await registerAuthRoutes(app, {
     authRepo,

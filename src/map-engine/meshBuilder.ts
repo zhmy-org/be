@@ -8,7 +8,9 @@ import {
 import { smoothGrid } from './elevation.js';
 import { getMarkerIconOutline } from './markerIcons.js';
 import type {
+  BuildingRoofShape,
   CityData,
+  CityDetailKind,
   FabricationSettings,
   FrameSize,
   GeoBounds,
@@ -24,6 +26,7 @@ export interface UnifiedBuildResult {
   baseGeometry: THREE.BufferGeometry;
   waterGeometry: THREE.BufferGeometry;
   parksGeometry: THREE.BufferGeometry;
+  detailsGeometry: THREE.BufferGeometry;
   roadsGeometry: THREE.BufferGeometry;
   buildingsGeometry: THREE.BufferGeometry;
   markersGeometry: THREE.BufferGeometry;
@@ -46,23 +49,41 @@ function mergeNonIndexedGeometries(
   }
 
   const normalized: THREE.BufferGeometry[] = [];
-  let totalFloats = 0;
+  let totalVerts = 0;
 
   for (const g of geometries) {
     const nonIdx = g.index ? g.toNonIndexed() : g;
     const pos = nonIdx.getAttribute('position');
     if (pos && pos.count >= 3) {
       normalized.push(nonIdx);
-      totalFloats += pos.count * 3;
+      totalVerts += pos.count;
     }
   }
 
-  const mergedPositions = new Float32Array(totalFloats);
-  let offset = 0;
+  const mergedPositions = new Float32Array(totalVerts * 3);
+  const mergedShellIds = new Uint32Array(totalVerts);
+  let posOffset = 0;
+  let vertOffset = 0;
+  let nextShellId = 0;
+
   for (const g of normalized) {
     const pos = g.getAttribute('position') as THREE.BufferAttribute;
-    mergedPositions.set(pos.array as Float32Array, offset);
-    offset += pos.count * 3;
+    const localShell = g.getAttribute('shellId') as THREE.BufferAttribute | undefined;
+    mergedPositions.set(pos.array as Float32Array, posOffset);
+    if (localShell) {
+      let maxLocal = 0;
+      for (let i = 0; i < pos.count; i++) {
+        const val = Math.max(0, Math.round(localShell.getX(i)));
+        mergedShellIds[vertOffset + i] = nextShellId + val;
+        if (val > maxLocal) maxLocal = val;
+      }
+      nextShellId += maxLocal + 1;
+    } else {
+      mergedShellIds.fill(nextShellId, vertOffset, vertOffset + pos.count);
+      nextShellId += 1;
+    }
+    posOffset += pos.count * 3;
+    vertOffset += pos.count;
     if (!geometries.includes(g)) {
       g.dispose();
     }
@@ -70,8 +91,291 @@ function mergeNonIndexedGeometries(
 
   const out = new THREE.BufferGeometry();
   out.setAttribute('position', new THREE.BufferAttribute(mergedPositions, 3));
+  out.setAttribute('shellId', new THREE.BufferAttribute(mergedShellIds, 1));
   out.computeVertexNormals();
   return out;
+}
+
+function mergeColoredGeometries(
+  items: Array<{ geom: THREE.BufferGeometry; colorHex: string }>
+): THREE.BufferGeometry {
+  if (items.length === 0) {
+    const empty = new THREE.BufferGeometry();
+    empty.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    return empty;
+  }
+
+  const normalized: Array<{ g: THREE.BufferGeometry; owns: boolean; color: THREE.Color }> = [];
+  let totalVerts = 0;
+
+  for (const item of items) {
+    const nonIdx = item.geom.index ? item.geom.toNonIndexed() : item.geom;
+    const pos = nonIdx.getAttribute('position');
+    if (pos && pos.count >= 3) {
+      normalized.push({
+        g: nonIdx,
+        owns: nonIdx !== item.geom,
+        color: new THREE.Color(item.colorHex),
+      });
+      totalVerts += pos.count;
+    } else if (nonIdx !== item.geom) {
+      nonIdx.dispose();
+    }
+  }
+
+  if (totalVerts === 0) {
+    const empty = new THREE.BufferGeometry();
+    empty.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    return empty;
+  }
+
+  const mergedPositions = new Float32Array(totalVerts * 3);
+  const mergedColors = new Float32Array(totalVerts * 3);
+  const mergedShellIds = new Uint32Array(totalVerts);
+  let posOffset = 0;
+  let vertOffset = 0;
+  let nextShellId = 0;
+
+  for (const entry of normalized) {
+    const pos = entry.g.getAttribute('position') as THREE.BufferAttribute;
+    const localShell = entry.g.getAttribute('shellId') as THREE.BufferAttribute | undefined;
+    mergedPositions.set(pos.array as Float32Array, posOffset);
+    const r = entry.color.r;
+    const gCol = entry.color.g;
+    const b = entry.color.b;
+    let maxLocal = 0;
+    for (let i = 0; i < pos.count; i++) {
+      const ci = (vertOffset + i) * 3;
+      mergedColors[ci] = r;
+      mergedColors[ci + 1] = gCol;
+      mergedColors[ci + 2] = b;
+      if (localShell) {
+        const val = Math.max(0, Math.round(localShell.getX(i)));
+        mergedShellIds[vertOffset + i] = nextShellId + val;
+        if (val > maxLocal) maxLocal = val;
+      } else {
+        mergedShellIds[vertOffset + i] = nextShellId;
+      }
+    }
+    nextShellId += localShell ? maxLocal + 1 : 1;
+    posOffset += pos.count * 3;
+    vertOffset += pos.count;
+    if (entry.owns) {
+      entry.g.dispose();
+    }
+  }
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(mergedPositions, 3));
+  out.setAttribute('color', new THREE.BufferAttribute(mergedColors, 3));
+  out.setAttribute('shellId', new THREE.BufferAttribute(mergedShellIds, 1));
+  out.computeVertexNormals();
+  return out;
+}
+
+const DETAIL_HEIGHT_MM: Record<CityDetailKind, number> = {
+  beach: 0.25,
+  pool: 0.3,
+  cemetery: 0.32,
+  parking: 0.4,
+  plaza: 0.45,
+  pitch: 0.55,
+  platform: 0.6,
+  runway: 0.65,
+  pier: 0.75,
+  stadium: 0.95,
+};
+
+const DETAIL_COLOR_HEX: Record<CityDetailKind, string> = {
+  beach: '#dfd0a8',
+  pool: '#3db8e8',
+  cemetery: '#8fa38b',
+  parking: '#8d939b',
+  plaza: '#cfc7b8',
+  pitch: '#6fa856',
+  platform: '#a5aab2',
+  runway: '#696f77',
+  pier: '#a8987e',
+  stadium: '#b8865c',
+};
+
+function buildWatertightRoofedPrism(
+  pts: THREE.Vector2[],
+  zBottom: number,
+  zTop: number,
+  roofShape: BuildingRoofShape
+): THREE.BufferGeometry | null {
+  const n = pts.length;
+  if (n < 3) return null;
+  let cx = 0;
+  let cy = 0;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of pts) {
+    cx += p.x;
+    cy += p.y;
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  cx /= n;
+  cy /= n;
+
+  // Strictly star-shaped check around centroid guarantees zero folded cap/roof faces
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    const cross = (a.x - cx) * (b.y - cy) - (a.y - cy) * (b.x - cx);
+    if (cross <= 1e-3) return null;
+  }
+
+  const wallDepth = Math.max(0.2, zTop - zBottom);
+  const minSpan = Math.min(maxX - minX, maxY - minY);
+  const roofH = Math.max(0.8, Math.min(3.2, Math.min(minSpan * 0.35, wallDepth * 0.45)));
+
+  const tris: number[] = [];
+  const pushTri = (
+    ax: number, ay: number, az: number,
+    bx: number, by: number, bz: number,
+    px: number, py: number, pz: number
+  ) => {
+    tris.push(ax, ay, az, bx, by, bz, px, py, pz);
+  };
+
+  // Bottom cap (normal -Z, CW viewed from +Z)
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    pushTri(cx, cy, zBottom, b.x, b.y, zBottom, a.x, a.y, zBottom);
+  }
+
+  // Vertical side walls zBottom -> zTop (outward normal)
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    pushTri(a.x, a.y, zBottom, b.x, b.y, zBottom, b.x, b.y, zTop);
+    pushTri(a.x, a.y, zBottom, b.x, b.y, zTop, a.x, a.y, zTop);
+  }
+
+  const makeScaledRing = (scale: number, z: number): Array<{ x: number; y: number; z: number }> =>
+    pts.map((p) => ({
+      x: cx + (p.x - cx) * scale,
+      y: cy + (p.y - cy) * scale,
+      z,
+    }));
+
+  const emitBand = (
+    lower: Array<{ x: number; y: number; z: number }>,
+    upper: Array<{ x: number; y: number; z: number }>
+  ) => {
+    for (let i = 0; i < n; i++) {
+      const next = (i + 1) % n;
+      const a0 = lower[i];
+      const b0 = lower[next];
+      const a1 = upper[i];
+      const b1 = upper[next];
+      pushTri(a0.x, a0.y, a0.z, b0.x, b0.y, b0.z, b1.x, b1.y, b1.z);
+      pushTri(a0.x, a0.y, a0.z, b1.x, b1.y, b1.z, a1.x, a1.y, a1.z);
+    }
+  };
+
+  const baseRing = pts.map((p) => ({ x: p.x, y: p.y, z: zTop }));
+  if (roofShape === 'dome' || roofShape === 'onion' || roofShape === 'round') {
+    const r1 = makeScaledRing(0.78, zTop + roofH * 0.52);
+    const r2 = makeScaledRing(0.44, zTop + roofH * 0.86);
+    emitBand(baseRing, r1);
+    emitBand(r1, r2);
+    for (let i = 0; i < n; i++) {
+      const a = r2[i];
+      const b = r2[(i + 1) % n];
+      pushTri(a.x, a.y, a.z, b.x, b.y, b.z, cx, cy, zTop + roofH);
+    }
+  } else if (roofShape === 'mansard') {
+    const topRing = makeScaledRing(0.68, zTop + roofH * 0.72);
+    emitBand(baseRing, topRing);
+    for (let i = 0; i < n; i++) {
+      const a = topRing[i];
+      const b = topRing[(i + 1) % n];
+      pushTri(a.x, a.y, a.z, b.x, b.y, b.z, cx, cy, topRing[0].z);
+    }
+  } else if (
+    roofShape === 'gabled' ||
+    roofShape === 'hipped' ||
+    roofShape === 'half_hipped' ||
+    roofShape === 'saltbox'
+  ) {
+    // Find principal elongation axis via covariance
+    let cxx = 0;
+    let cyy = 0;
+    let cxy = 0;
+    for (const p of pts) {
+      const dx = p.x - cx;
+      const dy = p.y - cy;
+      cxx += dx * dx;
+      cyy += dy * dy;
+      cxy += dx * dy;
+    }
+    const ang = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+    const ux = Math.cos(ang);
+    const uy = Math.sin(ang);
+    const vx = -uy;
+    const vy = ux;
+    const ridgeRing = pts.map((p) => {
+      const dx = p.x - cx;
+      const dy = p.y - cy;
+      const pu = (dx * ux + dy * uy) * 0.72;
+      const pv = (dx * vx + dy * vy) * 0.14;
+      return {
+        x: cx + pu * ux + pv * vx,
+        y: cy + pu * uy + pv * vy,
+        z: zTop + roofH,
+      };
+    });
+    emitBand(baseRing, ridgeRing);
+    for (let i = 0; i < n; i++) {
+      const a = ridgeRing[i];
+      const b = ridgeRing[(i + 1) % n];
+      pushTri(a.x, a.y, a.z, b.x, b.y, b.z, cx, cy, zTop + roofH);
+    }
+  } else {
+    // pyramidal / conical
+    for (let i = 0; i < n; i++) {
+      const a = baseRing[i];
+      const b = baseRing[(i + 1) % n];
+      pushTri(a.x, a.y, a.z, b.x, b.y, b.z, cx, cy, zTop + roofH);
+    }
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(tris), 3));
+  geom.computeVertexNormals();
+  return geom;
+}
+
+function signedAreaVec2(pts: THREE.Vector2[]): number {
+  let area2 = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    area2 += a.x * b.y - b.x * a.y;
+  }
+  return area2;
+}
+
+function pointInVec2Ring(pt: THREE.Vector2, ring: THREE.Vector2[]): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i].x;
+    const yi = ring[i].y;
+    const xj = ring[j].x;
+    const yj = ring[j].y;
+    const hit = yi > pt.y !== yj > pt.y && pt.x < ((xj - xi) * (pt.y - yi)) / (yj - yi + 1e-12) + xi;
+    if (hit) inside = !inside;
+  }
+  return inside;
 }
 
 function createPolygonPrism(
@@ -80,7 +384,8 @@ function createPolygonPrism(
   heightMm: number,
   zBottom: number,
   depth: number,
-  holes?: NormalizedPoint[][]
+  holes?: NormalizedPoint[][],
+  roofShape?: BuildingRoofShape
 ): THREE.BufferGeometry | null {
   if (polygon.length < 3 || depth <= 0.05) return null;
 
@@ -97,34 +402,118 @@ function createPolygonPrism(
     if (out.length >= 2 && out[0].distanceTo(out[out.length - 1]) < 0.15) {
       out.pop();
     }
+    // Remove consecutive collinear vertices that can trigger degenerate earcut/side walls
+    let changed = true;
+    while (changed && out.length >= 3) {
+      changed = false;
+      const next: THREE.Vector2[] = [];
+      for (let i = 0; i < out.length; i++) {
+        const a = out[(i + out.length - 1) % out.length];
+        const b = out[i];
+        const c = out[(i + 1) % out.length];
+        const abx = b.x - a.x;
+        const aby = b.y - a.y;
+        const bcx = c.x - b.x;
+        const bcy = c.y - b.y;
+        const cross = Math.abs(abx * bcy - aby * bcx);
+        const lenProd = Math.hypot(abx, aby) * Math.hypot(bcx, bcy);
+        if (lenProd < 1e-8 || cross < 2e-3 * lenProd) {
+          changed = true;
+          continue;
+        }
+        next.push(b);
+      }
+      if (changed) {
+        out.length = 0;
+        out.push(...next);
+      }
+    }
     return out;
+  };
+
+  const isPrismWatertight = (geom: THREE.BufferGeometry): boolean => {
+    const pos = geom.getAttribute('position') as THREE.BufferAttribute | undefined;
+    if (!pos || pos.count < 12) return false;
+    const arr = pos.array as ArrayLike<number>;
+    const edgeCounts = new Map<string, number>();
+    const q = (v: number) => Math.round(v * 1000);
+    const vk = (x: number, y: number, z: number) => `${q(x)},${q(y)},${q(z)}`;
+    for (let t = 0; t < Math.floor(pos.count / 3); t++) {
+      const i = t * 9;
+      const a = vk(arr[i], arr[i + 1], arr[i + 2]);
+      const b = vk(arr[i + 3], arr[i + 4], arr[i + 5]);
+      const c = vk(arr[i + 6], arr[i + 7], arr[i + 8]);
+      if (a === b || b === c || a === c) continue;
+      for (const [u, v] of [
+        [a, b],
+        [b, c],
+        [c, a],
+      ]) {
+        const uk = u < v ? `${u}|${v}` : `${v}|${u}`;
+        edgeCounts.set(uk, (edgeCounts.get(uk) ?? 0) + 1);
+      }
+    }
+    if (edgeCounts.size === 0) return false;
+    for (const cnt of edgeCounts.values()) {
+      if (cnt !== 2) return false;
+    }
+    return true;
   };
 
   const pts = toCleanVec2(polygon);
   if (pts.length < 3) return null;
 
-  let area2 = 0;
-  for (let i = 0; i < pts.length; i++) {
-    const a = pts[i];
-    const b = pts[(i + 1) % pts.length];
-    area2 += a.x * b.y - b.x * a.y;
-  }
+  let area2 = signedAreaVec2(pts);
   if (Math.abs(area2) < 0.25) return null;
+  if (area2 < 0) {
+    pts.reverse();
+    area2 = -area2;
+  }
 
-  const shape = new THREE.Shape(pts);
-  if (holes && holes.length > 0) {
-    for (const holeRing of holes) {
-      const holePts = toCleanVec2(holeRing);
-      if (holePts.length >= 3) {
-        shape.holes.push(new THREE.Path(holePts));
+  const extrudeWithHoles = (withHoles: boolean): THREE.BufferGeometry => {
+    const shape = new THREE.Shape(pts);
+    if (withHoles && holes && holes.length > 0) {
+      for (const holeRing of holes) {
+        const holePts = toCleanVec2(holeRing);
+        if (holePts.length < 3) continue;
+        const holeArea2 = signedAreaVec2(holePts);
+        if (Math.abs(holeArea2) < 0.25) continue;
+        if (holeArea2 > 0) holePts.reverse();
+        if (holePts.every((hp) => pointInVec2Ring(hp, pts))) {
+          shape.holes.push(new THREE.Path(holePts));
+        }
       }
     }
+    return new THREE.ExtrudeGeometry(shape, {
+      depth,
+      bevelEnabled: false,
+      curveSegments: 1,
+    });
+  };
+
+  if (roofShape && roofShape !== 'flat' && (!holes || holes.length === 0)) {
+    const roofed = buildWatertightRoofedPrism(pts, zBottom, zBottom + depth, roofShape);
+    if (roofed) {
+      if (isPrismWatertight(roofed)) {
+        return roofed;
+      }
+      roofed.dispose();
+    }
   }
-  const geom = new THREE.ExtrudeGeometry(shape, {
-    depth,
-    bevelEnabled: false,
-    curveSegments: 1,
-  });
+
+  let geom = extrudeWithHoles(true);
+  if (!isPrismWatertight(geom)) {
+    geom.dispose();
+    if (holes && holes.length > 0) {
+      geom = extrudeWithHoles(false);
+      if (!isPrismWatertight(geom)) {
+        geom.dispose();
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
   geom.translate(0, 0, zBottom);
   return geom;
 }
@@ -229,6 +618,9 @@ function createSlopedRoadRibbon(
   if (points.length < 2) return null;
   const halfW = roadWidthMm / 2;
   const segTris: number[] = [];
+  const segShellIds: number[] = [];
+  const localSeenSegs = new Set<string>();
+  let nextSegShell = 0;
 
   const pushTri = (
     ax: number,
@@ -239,9 +631,11 @@ function createSlopedRoadRibbon(
     bz: number,
     cx: number,
     cy: number,
-    cz: number
+    cz: number,
+    sid: number
   ) => {
     segTris.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+    segShellIds.push(sid, sid, sid);
   };
 
   for (let i = 0; i < points.length - 1; i++) {
@@ -255,6 +649,11 @@ function createSlopedRoadRibbon(
     const dy = by - ay;
     const len = Math.hypot(dx, dy);
     if (len < 0.2) continue;
+    const ka = `${Math.round(ax * 20)},${Math.round(ay * 20)}`;
+    const kb = `${Math.round(bx * 20)},${Math.round(by * 20)}`;
+    const segKey = ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+    if (localSeenSegs.has(segKey)) continue;
+    localSeenSegs.add(segKey);
     if (skipSegment && skipSegment(ax, ay, bx, by)) continue;
 
     const nx = (-dy / len) * halfW;
@@ -290,24 +689,26 @@ function createSlopedRoadRibbon(
     const bLy = by + ey + ny;
     const bRx = bx + ex - nx;
     const bRy = by + ey - ny;
+    const sid = nextSegShell++;
 
-    pushTri(aLx, aLy, zaTop, aRx, aRy, zaTop, bRx, bRy, zbTop);
-    pushTri(aLx, aLy, zaTop, bRx, bRy, zbTop, bLx, bLy, zbTop);
-    pushTri(aLx, aLy, zaBot, bRx, bRy, zbBot, aRx, aRy, zaBot);
-    pushTri(aLx, aLy, zaBot, bLx, bLy, zbBot, bRx, bRy, zbBot);
-    pushTri(aLx, aLy, zaTop, bLx, bLy, zbTop, bLx, bLy, zbBot);
-    pushTri(aLx, aLy, zaTop, bLx, bLy, zbBot, aLx, aLy, zaBot);
-    pushTri(aRx, aRy, zaTop, aRx, aRy, zaBot, bRx, bRy, zbBot);
-    pushTri(aRx, aRy, zaTop, bRx, bRy, zbBot, bRx, bRy, zbTop);
-    pushTri(aLx, aLy, zaTop, aLx, aLy, zaBot, aRx, aRy, zaBot);
-    pushTri(aLx, aLy, zaTop, aRx, aRy, zaBot, aRx, aRy, zaTop);
-    pushTri(bLx, bLy, zbTop, bRx, bRy, zbBot, bLx, bLy, zbBot);
-    pushTri(bLx, bLy, zbTop, bRx, bRy, zbTop, bRx, bRy, zbBot);
+    pushTri(aLx, aLy, zaTop, aRx, aRy, zaTop, bRx, bRy, zbTop, sid);
+    pushTri(aLx, aLy, zaTop, bRx, bRy, zbTop, bLx, bLy, zbTop, sid);
+    pushTri(aLx, aLy, zaBot, bRx, bRy, zbBot, aRx, aRy, zaBot, sid);
+    pushTri(aLx, aLy, zaBot, bLx, bLy, zbBot, bRx, bRy, zbBot, sid);
+    pushTri(aLx, aLy, zaTop, bLx, bLy, zbTop, bLx, bLy, zbBot, sid);
+    pushTri(aLx, aLy, zaTop, bLx, bLy, zbBot, aLx, aLy, zaBot, sid);
+    pushTri(aRx, aRy, zaTop, aRx, aRy, zaBot, bRx, bRy, zbBot, sid);
+    pushTri(aRx, aRy, zaTop, bRx, bRy, zbBot, bRx, bRy, zbTop, sid);
+    pushTri(aLx, aLy, zaTop, aLx, aLy, zaBot, aRx, aRy, zaBot, sid);
+    pushTri(aLx, aLy, zaTop, aRx, aRy, zaBot, aRx, aRy, zaTop, sid);
+    pushTri(bLx, bLy, zbTop, bRx, bRy, zbBot, bLx, bLy, zbBot, sid);
+    pushTri(bLx, bLy, zbTop, bRx, bRy, zbTop, bRx, bRy, zbBot, sid);
   }
 
   if (segTris.length === 0) return null;
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(segTris), 3));
+  geom.setAttribute('shellId', new THREE.BufferAttribute(new Uint32Array(segShellIds), 1));
   geom.computeVertexNormals();
   return geom;
 }
@@ -366,7 +767,8 @@ function buildUnifiedInternal(
   frame: FrameSize,
   settings: FabricationSettings,
   openShell: boolean,
-  bounds?: GeoBounds
+  bounds?: GeoBounds,
+  multiPartMode = false
 ): UnifiedBuildResult {
   const widthMm = frame.innerWidthMm;
   const heightMm = frame.innerHeightMm;
@@ -1407,18 +1809,121 @@ function buildUnifiedInternal(
   };
 
   const parkParts: THREE.BufferGeometry[] = [];
-  if (settings.layers.greenery && !hasElevation && cityData) {
+  if (
+    settings.layers.greenery &&
+    cityData &&
+    (!hasElevation || elevSpanM < 60 || settings.layers.buildings)
+  ) {
     for (const p of cityData.parks) {
       if (isCentroidInWater(p.polygon)) continue;
       if (isPolygonNearSocket(p.polygon)) continue;
-      const zBottom = openShell ? baseMm - 0.1 : 0;
-      const depth = openShell ? 0.45 : baseMm + 0.35;
+      let minZ = baseMm;
+      let maxZ = baseMm;
+      if (hasElevation) {
+        minZ = Infinity;
+        maxZ = -Infinity;
+        for (const pt of p.polygon) {
+          const z = sampleZ(pt.x, pt.y);
+          if (z < minZ) minZ = z;
+          if (z > maxZ) maxZ = z;
+        }
+      }
+      const zBottom = openShell
+        ? Math.max(0.05, minZ - 0.3)
+        : multiPartMode
+          ? Math.max(0.3, minZ - 0.5)
+          : 0;
+      const topZ = (hasElevation ? maxZ * 0.65 + minZ * 0.35 : baseMm) + 0.35;
+      const depth = Math.max(0.35, topZ - zBottom);
       const g = createPolygonPrism(p.polygon, widthMm, heightMm, zBottom, depth);
+      if (g) parkParts.push(g);
+    }
+    const greenLineBotZ = openShell
+      ? undefined
+      : multiPartMode
+        ? (nx: number, ny: number) => Math.max(0.3, sampleZ(nx, ny) - 0.5)
+        : () => 0;
+    for (const gl of cityData.greeneryLines ?? []) {
+      const resolved = hasCutout ? resolveRoadOverWater(gl.points, 0.003) : gl.points;
+      const g = createSlopedRoadRibbon(
+        resolved,
+        widthMm,
+        heightMm,
+        0.9,
+        sampleZ,
+        0.85,
+        0.5,
+        greenLineBotZ
+      );
       if (g) parkParts.push(g);
     }
   }
   const parksGeometry = mergeNonIndexedGeometries(parkParts);
   parkParts.forEach((g) => g.dispose());
+
+  // Details layer: beaches (+0.25), parking (+0.40), plazas (+0.45), pitches (+0.55),
+  // running tracks (+0.60), runways (+0.65), piers/quays/marinas (+0.75, grounded to 0 over water!), stadiums (+0.95)
+  const detailItems: Array<{ geom: THREE.BufferGeometry; colorHex: string }> = [];
+  if (cityData) {
+    for (const d of cityData.details ?? []) {
+      const isPier = d.kind === 'pier';
+      if (!isPier && isCentroidInWater(d.polygon)) continue;
+      if (isPolygonNearSocket(d.polygon)) continue;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const p of d.polygon) {
+        const z = sampleZ(p.x, p.y);
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+      const hAbove = DETAIL_HEIGHT_MM[d.kind];
+      const zBottom = openShell
+        ? Math.max(0.05, minZ - 0.3)
+        : isPier
+          ? 0
+          : multiPartMode
+            ? Math.max(0.3, minZ - 0.5)
+            : 0;
+      const topZ = (isPier ? Math.max(baseMm, minZ) : hasElevation ? maxZ : baseMm) + hAbove;
+      const g = createPolygonPrism(
+        d.polygon,
+        widthMm,
+        heightMm,
+        zBottom,
+        Math.max(0.25, topZ - zBottom),
+        d.holes
+      );
+      if (g) detailItems.push({ geom: g, colorHex: DETAIL_COLOR_HEX[d.kind] });
+    }
+
+    for (const dl of cityData.detailLines ?? []) {
+      const isPier = dl.kind === 'pier';
+      const lineW = dl.kind === 'runway' ? 3.2 : dl.kind === 'pier' ? 1.4 : 1.1;
+      const hAbove = dl.kind === 'pier' ? 0.75 : dl.kind === 'runway' ? 0.65 : 0.6;
+      const colorHex =
+        dl.kind === 'track' ? '#c87448' : dl.kind === 'pier' ? '#a8987e' : '#696f77';
+      const botFn = openShell
+        ? undefined
+        : isPier
+          ? () => 0
+          : multiPartMode
+            ? (nx: number, ny: number) => Math.max(0.3, sampleZ(nx, ny) - 0.5)
+            : () => 0;
+      const g = createSlopedRoadRibbon(
+        dl.points,
+        widthMm,
+        heightMm,
+        lineW,
+        sampleZ,
+        hAbove,
+        0.5,
+        botFn
+      );
+      if (g) detailItems.push({ geom: g, colorHex });
+    }
+  }
+  const detailsGeometry = mergeColoredGeometries(detailItems);
+  detailItems.forEach((it) => it.geom.dispose());
 
   const waterParts: THREE.BufferGeometry[] = [];
   if (settings.layers.water && !settings.waterCutout && cityData) {
@@ -1430,7 +1935,11 @@ function buildUnifiedInternal(
         if (z < minZ) minZ = z;
         if (z > maxZ) maxZ = z;
       }
-      const zBottom = openShell ? Math.max(0.05, minZ - 0.5) : 0;
+      const zBottom = openShell
+        ? Math.max(0.05, minZ - 0.5)
+        : multiPartMode
+          ? Math.max(0.3, minZ - 0.5)
+          : 0;
       const topZ = (hasElevation ? maxZ * 0.15 + minZ * 0.85 : baseMm) + 0.72;
       const g = createPolygonPrism(
         w.polygon,
@@ -1442,7 +1951,11 @@ function buildUnifiedInternal(
       );
       if (g) waterParts.push(g);
     }
-    const waterLineBotZ = openShell ? undefined : () => 0;
+    const waterLineBotZ = openShell
+      ? undefined
+      : multiPartMode
+        ? (nx: number, ny: number) => Math.max(0.3, sampleZ(nx, ny) - 0.5)
+        : () => 0;
     for (const wl of cityData.waterLines ?? []) {
       const wlW = wl.tier === 'river' ? 3.2 : wl.tier === 'canal' ? 2.2 : 1.4;
       const g = createSlopedRoadRibbon(
@@ -1461,9 +1974,174 @@ function buildUnifiedInternal(
   const waterGeometry = mergeNonIndexedGeometries(waterParts);
   waterParts.forEach((g) => g.dispose());
 
-  const roadParts: THREE.BufferGeometry[] = [];
+  // Pre-index active building footprints into a 32x32 spatial hash grid so non-bridge roads
+  // are cleanly clipped outside building interiors (preventing overlap/under-building artifacts).
+  const activeBuildingBoxes: PolyBBox[] = [];
+  const BLDG_GRID_N = 32;
+  const bldgGrid: number[][] = [];
+  if (settings.layers.buildings && cityData && cityData.buildings.length > 0) {
+    for (let i = 0; i < BLDG_GRID_N * BLDG_GRID_N; i++) bldgGrid.push([]);
+    for (const b of cityData.buildings) {
+      if (isCentroidInWater(b.polygon)) continue;
+      if (isPolygonNearSocket(b.polygon)) continue;
+      if (b.polygon.length < 3) continue;
+      const box = toPolyBBox(b.polygon);
+      const idx = activeBuildingBoxes.length;
+      activeBuildingBoxes.push(box);
+      const gx0 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(box.minX * BLDG_GRID_N)));
+      const gx1 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(box.maxX * BLDG_GRID_N)));
+      const gy0 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(box.minY * BLDG_GRID_N)));
+      const gy1 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(box.maxY * BLDG_GRID_N)));
+      for (let gy = gy0; gy <= gy1; gy++) {
+        for (let gx = gx0; gx <= gx1; gx++) {
+          bldgGrid[gy * BLDG_GRID_N + gx].push(idx);
+        }
+      }
+    }
+  }
+
+  const clipPolylineOutsideBuildings = (pts: NormalizedPoint[]): NormalizedPoint[][] => {
+    if (activeBuildingBoxes.length === 0 || pts.length < 2) return [pts];
+
+    const stepNorm = Math.max(0.0005, 0.35 / Math.max(widthMm, heightMm));
+    const results: NormalizedPoint[][] = [];
+    let current: NormalizedPoint[] = [];
+
+    const collectCandidates = (minX: number, maxX: number, minY: number, maxY: number): number[] => {
+      const gx0 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(minX * BLDG_GRID_N)));
+      const gx1 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(maxX * BLDG_GRID_N)));
+      const gy0 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(minY * BLDG_GRID_N)));
+      const gy1 = Math.max(0, Math.min(BLDG_GRID_N - 1, Math.floor(maxY * BLDG_GRID_N)));
+      const seen = new Set<number>();
+      const out: number[] = [];
+      for (let gy = gy0; gy <= gy1; gy++) {
+        for (let gx = gx0; gx <= gx1; gx++) {
+          const cell = bldgGrid[gy * BLDG_GRID_N + gx];
+          for (let i = 0; i < cell.length; i++) {
+            const bi = cell[i];
+            if (seen.has(bi)) continue;
+            seen.add(bi);
+            const bb = activeBuildingBoxes[bi];
+            if (bb.maxX >= minX && bb.minX <= maxX && bb.maxY >= minY && bb.minY <= maxY) {
+              out.push(bi);
+            }
+          }
+        }
+      }
+      return out;
+    };
+
+    const isInsideAny = (x: number, y: number, cands: number[]): boolean => {
+      for (let i = 0; i < cands.length; i++) {
+        if (pointInPolyBBox(x, y, activeBuildingBoxes[cands[i]])) return true;
+      }
+      return false;
+    };
+
+    const flushCurrent = () => {
+      if (current.length >= 2) {
+        let lenMm = 0;
+        for (let i = 0; i < current.length - 1; i++) {
+          lenMm += Math.hypot(
+            (current[i + 1].x - current[i].x) * widthMm,
+            (current[i + 1].y - current[i].y) * heightMm
+          );
+        }
+        if (lenMm >= 0.25) {
+          results.push(current);
+        }
+      }
+      current = [];
+    };
+
+    const startCandidates = collectCandidates(pts[0].x, pts[0].x, pts[0].y, pts[0].y);
+    let prevInside = startCandidates.length > 0 && isInsideAny(pts[0].x, pts[0].y, startCandidates);
+    if (!prevInside) {
+      current.push(pts[0]);
+    }
+
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const segMinX = Math.min(a.x, b.x);
+      const segMaxX = Math.max(a.x, b.x);
+      const segMinY = Math.min(a.y, b.y);
+      const segMaxY = Math.max(a.y, b.y);
+      const cands = collectCandidates(segMinX, segMaxX, segMinY, segMaxY);
+
+      if (cands.length === 0) {
+        if (prevInside) {
+          current.push(a);
+          prevInside = false;
+        }
+        current.push(b);
+        continue;
+      }
+
+      const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+      const steps = Math.max(1, Math.min(64, Math.ceil(segLen / stepNorm)));
+      let prevT = 0;
+
+      for (let k = 1; k <= steps; k++) {
+        const t = k / steps;
+        const x = a.x + (b.x - a.x) * t;
+        const y = a.y + (b.y - a.y) * t;
+        const curInside = isInsideAny(x, y, cands);
+
+        if (curInside !== prevInside) {
+          let lo = prevT;
+          let hi = t;
+          for (let it = 0; it < 4; it++) {
+            const m = (lo + hi) * 0.5;
+            const mx = a.x + (b.x - a.x) * m;
+            const my = a.y + (b.y - a.y) * m;
+            if (isInsideAny(mx, my, cands) === prevInside) {
+              lo = m;
+            } else {
+              hi = m;
+            }
+          }
+          const ct = (lo + hi) * 0.5;
+          const hitPt = {
+            x: a.x + (b.x - a.x) * ct,
+            y: a.y + (b.y - a.y) * ct,
+          };
+          if (!prevInside && curInside) {
+            current.push(hitPt);
+            flushCurrent();
+          } else {
+            current = [hitPt];
+          }
+          prevInside = curInside;
+        }
+        prevT = t;
+      }
+
+      if (!prevInside) {
+        current.push(b);
+      }
+    }
+
+    flushCurrent();
+    return results;
+  };
+
+  const roadItems: Array<{ geom: THREE.BufferGeometry; colorHex: string }> = [];
   if (settings.layers.roads && cityData) {
-    const groundBotZ = openShell ? undefined : () => 0;
+    const seenRoadSegs = new Set<string>();
+    const markAndCheckDupRoadSeg = (ax: number, ay: number, bx: number, by: number): boolean => {
+      const ka = `${Math.round(ax * 20)},${Math.round(ay * 20)}`;
+      const kb = `${Math.round(bx * 20)},${Math.round(by * 20)}`;
+      const key = ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+      if (seenRoadSegs.has(key)) return true;
+      seenRoadSegs.add(key);
+      return false;
+    };
+    const groundBotZ = openShell
+      ? undefined
+      : multiPartMode
+        ? (nx: number, ny: number) => Math.max(0.3, sampleZ(nx, ny) - 0.5)
+        : () => 0;
     const bridgeSampleBotZ = openShell
       ? undefined
       : !hasCutout
@@ -1522,7 +2200,13 @@ function buildUnifiedInternal(
             ? 2.1
             : road.tier === 'secondary'
               ? 1.5
-              : 1.0;
+              : road.tier === 'rail'
+                ? 0.8
+                : road.tier === 'service'
+                  ? 0.85
+                  : road.tier === 'footway'
+                    ? 0.65
+                    : 1.0;
       const roadH =
         road.tier === 'motorway'
           ? 1.65
@@ -1530,38 +2214,55 @@ function buildUnifiedInternal(
             ? 1.45
             : road.tier === 'secondary'
               ? 1.25
-              : 1.05;
-      const makeSkipRoadSeg =
-        markerSockets.length === 0
-          ? undefined
-          : (ax: number, ay: number, bx: number, by: number): boolean => {
-              const clearR = socketRadiusMm + roadW * 0.35;
-              const clearRSq = clearR * clearR;
-              for (const sock of markerSockets) {
-                if (distToSegSq(sock.cx, sock.cy, ax, ay, bx, by) < clearRSq) {
-                  return true;
-                }
-              }
-              return false;
-            };
+              : road.tier === 'rail'
+                ? 1.15
+                : road.tier === 'service'
+                  ? 0.85
+                  : road.tier === 'footway'
+                    ? 0.65
+                    : 1.05;
+      const roadColorHex =
+        road.tier === 'rail'
+          ? '#3b4148'
+          : road.tier === 'service'
+            ? '#6f757d'
+            : road.tier === 'footway'
+              ? '#8a8f96'
+              : '#5e646c';
+      const makeSkipRoadSeg = (ax: number, ay: number, bx: number, by: number): boolean => {
+        if (!road.isBridge && markAndCheckDupRoadSeg(ax, ay, bx, by)) return true;
+        if (markerSockets.length > 0) {
+          const clearR = socketRadiusMm + roadW * 0.35;
+          const clearRSq = clearR * clearR;
+          for (const sock of markerSockets) {
+            if (distToSegSq(sock.cx, sock.cy, ax, ay, bx, by) < clearRSq) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
       if (hasCutout && !road.isBridge) {
         const landMargin = Math.min(
           0.0045,
           (roadW * 0.55) / Math.min(widthMm, heightMm)
         );
         const resolvedPts = resolveRoadOverWater(road.points, landMargin);
-        const g = createSlopedRoadRibbon(
-          resolvedPts,
-          widthMm,
-          heightMm,
-          roadW,
-          sampleZ,
-          roadH,
-          0.5,
-          groundBotZ,
-          makeSkipRoadSeg
-        );
-        if (g) roadParts.push(g);
+        const clippedPolys = clipPolylineOutsideBuildings(resolvedPts);
+        for (const subPts of clippedPolys) {
+          const g = createSlopedRoadRibbon(
+            subPts,
+            widthMm,
+            heightMm,
+            roadW,
+            sampleZ,
+            roadH,
+            0.5,
+            groundBotZ,
+            makeSkipRoadSeg
+          );
+          if (g) roadItems.push({ geom: g, colorHex: roadColorHex });
+        }
       } else if (road.isBridge) {
         const g = createSlopedRoadRibbon(
           splitAtWaterCrossings(road.points),
@@ -1574,20 +2275,23 @@ function buildUnifiedInternal(
           bridgeSampleBotZ,
           makeSkipRoadSeg
         );
-        if (g) roadParts.push(g);
+        if (g) roadItems.push({ geom: g, colorHex: roadColorHex });
       } else {
-        const g = createSlopedRoadRibbon(
-          road.points,
-          widthMm,
-          heightMm,
-          roadW,
-          sampleZ,
-          roadH,
-          0.5,
-          groundBotZ,
-          makeSkipRoadSeg
-        );
-        if (g) roadParts.push(g);
+        const clippedPolys = clipPolylineOutsideBuildings(road.points);
+        for (const subPts of clippedPolys) {
+          const g = createSlopedRoadRibbon(
+            subPts,
+            widthMm,
+            heightMm,
+            roadW,
+            sampleZ,
+            roadH,
+            0.5,
+            groundBotZ,
+            makeSkipRoadSeg
+          );
+          if (g) roadItems.push({ geom: g, colorHex: roadColorHex });
+        }
       }
     }
     for (const br of cityData.bridges ?? []) {
@@ -1598,7 +2302,12 @@ function buildUnifiedInternal(
         if (z < minZ) minZ = z;
         if (z > maxZ) maxZ = z;
       }
-      const zBottom = !openShell && !hasCutout ? 0 : Math.max(0.25, minZ - 0.3);
+      const zBottom =
+        !openShell && !hasCutout
+          ? multiPartMode
+            ? Math.max(0.3, minZ - 0.5)
+            : 0
+          : Math.max(0.25, minZ - 0.3);
       const topZ = maxZ + 1.55;
       const g = createPolygonPrism(
         br.polygon,
@@ -1608,13 +2317,13 @@ function buildUnifiedInternal(
         Math.max(0.4, topZ - zBottom),
         br.holes
       );
-      if (g) roadParts.push(g);
+      if (g) roadItems.push({ geom: g, colorHex: '#5e646c' });
     }
   }
-  const roadsGeometry = mergeNonIndexedGeometries(roadParts);
-  roadParts.forEach((g) => g.dispose());
+  const roadsGeometry = mergeColoredGeometries(roadItems);
+  roadItems.forEach((it) => it.geom.dispose());
 
-  const buildingParts: THREE.BufferGeometry[] = [];
+  const buildingItems: Array<{ geom: THREE.BufferGeometry; colorHex: string }> = [];
   if (settings.layers.buildings && cityData) {
     let maxBuildingH = 12;
     for (const b of cityData.buildings) {
@@ -1638,7 +2347,11 @@ function buildUnifiedInternal(
         settings.maxReliefHeightMm * 1.15,
         Math.max(2.0, b.heightMeters * scaleFactor)
       );
-      const zBottom = openShell ? Math.max(0.05, minZ - 0.6) : 0;
+      const zBottom = openShell
+        ? Math.max(0.05, minZ - 0.6)
+        : multiPartMode
+          ? Math.max(0.3, minZ - 0.5)
+          : 0;
       const topZ = maxZ + hMm;
       const g = createPolygonPrism(
         b.polygon,
@@ -1646,22 +2359,74 @@ function buildUnifiedInternal(
         heightMm,
         zBottom,
         topZ - zBottom,
-        b.holes
+        b.holes,
+        b.roofShape
       );
       if (g) {
-        buildingParts.push(g);
-        if (topZ > actualMaxZ) actualMaxZ = topZ;
+        buildingItems.push({ geom: g, colorHex: '#9ea4ac' });
+        const pos = g.getAttribute('position') as THREE.BufferAttribute | undefined;
+        if (pos) {
+          for (let vi = 0; vi < pos.count; vi++) {
+            const vz = pos.getZ(vi);
+            if (vz > actualMaxZ) actualMaxZ = vz;
+          }
+        } else if (topZ > actualMaxZ) {
+          actualMaxZ = topZ;
+        }
+      }
+    }
+
+    // Historic fortress walls, retaining walls, stone walls & cliffs/escarpments
+    const wallBotZ = openShell
+      ? undefined
+      : multiPartMode
+        ? (nx: number, ny: number) => Math.max(0.3, sampleZ(nx, ny) - 0.5)
+        : () => 0;
+    for (const w of cityData.walls ?? []) {
+      const wWidth =
+        w.kind === 'city_wall'
+          ? 1.3
+          : w.kind === 'cliff'
+            ? 1.1
+            : w.kind === 'retaining_wall'
+              ? 0.9
+              : 0.7;
+      const wHeight =
+        w.kind === 'city_wall'
+          ? 2.4
+          : w.kind === 'cliff'
+            ? 1.8
+            : w.kind === 'retaining_wall'
+              ? 1.5
+              : 1.2;
+      const wColor = w.kind === 'cliff' ? '#8b8175' : '#b5aa98';
+      const resolved = hasCutout ? resolveRoadOverWater(w.points, 0.003) : w.points;
+      const clipped = clipPolylineOutsideBuildings(resolved);
+      for (const subPts of clipped) {
+        const g = createSlopedRoadRibbon(
+          subPts,
+          widthMm,
+          heightMm,
+          wWidth,
+          sampleZ,
+          wHeight,
+          0.5,
+          wallBotZ
+        );
+        if (g) buildingItems.push({ geom: g, colorHex: wColor });
       }
     }
   }
-  const buildingsGeometry = mergeNonIndexedGeometries(buildingParts);
-  buildingParts.forEach((g) => g.dispose());
+  const buildingsGeometry = mergeColoredGeometries(buildingItems);
+  buildingItems.forEach((it) => it.geom.dispose());
 
   // 3D-printable POI icon markers anchored cleanly onto sampleZ(nx, ny) (SIG-007)
   // Preview (openShell === true) always renders colored raised markers;
   // STL exports omit markersGeometry when markerMount === 'socket' (sockets cut in base, pins exported via pins-stl).
   const markerPositions: number[] = [];
   const markerColors: number[] = [];
+  const markerShellIds: number[] = [];
+  let nextMarkerShell = 0;
   if (
     (openShell || markerMount === 'raised') &&
     bounds &&
@@ -1685,7 +2450,11 @@ function buildUnifiedInternal(
         if (pts.length < 3) continue;
 
         const surfaceZ = sampleZ(nx, ny);
-        const zBottom = openShell ? Math.max(0.25, surfaceZ - 0.6) : 0;
+        const zBottom = openShell
+          ? Math.max(0.25, surfaceZ - 0.6)
+          : multiPartMode
+            ? Math.max(0.3, surfaceZ - 0.5)
+            : 0;
         const topZ = surfaceZ + m.heightMm + 1.5;
         const shape = new THREE.Shape(pts);
         const extruded = new THREE.ExtrudeGeometry(shape, {
@@ -1697,9 +2466,11 @@ function buildUnifiedInternal(
         const nonIdx = extruded.index ? extruded.toNonIndexed() : extruded;
         const pos = nonIdx.getAttribute('position') as THREE.BufferAttribute;
         const col = new THREE.Color(/^#[0-9a-fA-F]{6}$/.test(m.color) ? m.color : '#c83e37');
+        const sid = nextMarkerShell++;
         for (let i = 0; i < pos.count; i++) {
           markerPositions.push(pos.getX(i), pos.getY(i), pos.getZ(i));
           markerColors.push(col.r, col.g, col.b);
+          markerShellIds.push(sid);
         }
         if (topZ > actualMaxZ) actualMaxZ = topZ;
         if (nonIdx !== extruded) nonIdx.dispose();
@@ -1717,6 +2488,10 @@ function buildUnifiedInternal(
     new THREE.BufferAttribute(new Float32Array(markerColors), 3)
   );
   if (markerPositions.length > 0) {
+    markersGeometry.setAttribute(
+      'shellId',
+      new THREE.BufferAttribute(new Uint32Array(markerShellIds), 1)
+    );
     markersGeometry.computeVertexNormals();
   }
 
@@ -1724,6 +2499,7 @@ function buildUnifiedInternal(
     baseGeometry,
     waterGeometry,
     parksGeometry,
+    detailsGeometry,
     roadsGeometry,
     buildingsGeometry,
     markersGeometry,
@@ -1739,6 +2515,7 @@ function buildUnifiedInternal(
     baseGeometry,
     waterGeometry,
     parksGeometry,
+    detailsGeometry,
     roadsGeometry,
     buildingsGeometry,
     markersGeometry,
@@ -1808,9 +2585,10 @@ export function buildUnifiedMapMeshes(
   cityData: CityData | null,
   frame: FrameSize,
   settings: FabricationSettings,
-  bounds?: GeoBounds
+  bounds?: GeoBounds,
+  multiPartMode = false
 ): UnifiedBuildResult {
-  return buildUnifiedInternal(terrainGrid, cityData, frame, settings, false, bounds);
+  return buildUnifiedInternal(terrainGrid, cityData, frame, settings, false, bounds, multiPartMode);
 }
 
 /**
@@ -1917,6 +2695,7 @@ export function buildTier1Preview(
 
   const waterOpen = stripBottomFaces(built.waterGeometry);
   const parksOpen = stripBottomFaces(built.parksGeometry);
+  const detailsOpen = stripBottomFaces(built.detailsGeometry);
   const roadsOpen = stripBottomFaces(built.roadsGeometry);
   const buildingsOpen = stripBottomFaces(built.buildingsGeometry);
   const markersOpen = stripBottomFaces(built.markersGeometry);
@@ -1925,8 +2704,9 @@ export function buildTier1Preview(
     base: encodeNormalizedLayer(built.baseGeometry, longestMm, true),
     water: encodeNormalizedLayer(waterOpen, longestMm, false),
     parks: encodeNormalizedLayer(parksOpen, longestMm, false),
-    roads: encodeNormalizedLayer(roadsOpen, longestMm, false),
-    buildings: encodeNormalizedLayer(buildingsOpen, longestMm, false),
+    details: encodeNormalizedLayer(detailsOpen, longestMm, true),
+    roads: encodeNormalizedLayer(roadsOpen, longestMm, true),
+    buildings: encodeNormalizedLayer(buildingsOpen, longestMm, true),
     markers: encodeNormalizedLayer(markersOpen, longestMm, true),
   };
 
@@ -1934,6 +2714,7 @@ export function buildTier1Preview(
     (layers.base.vertexCount +
       layers.water.vertexCount +
       layers.parks.vertexCount +
+      layers.details.vertexCount +
       layers.roads.vertexCount +
       layers.buildings.vertexCount +
       layers.markers.vertexCount) /
@@ -1944,6 +2725,7 @@ export function buildTier1Preview(
   built.allExportGeometries.forEach((g) => g.dispose());
   waterOpen.dispose();
   parksOpen.dispose();
+  detailsOpen.dispose();
   roadsOpen.dispose();
   buildingsOpen.dispose();
   markersOpen.dispose();
@@ -1963,7 +2745,15 @@ export function buildTier1Preview(
     sourceParts.push(terrainGrid.source === 'aws-terrarium' ? 'DEM' : 'Demo DEM');
   }
   if (cityData && (settings.layers.water || settings.layers.greenery || settings.layers.roads || settings.layers.buildings)) {
-    sourceParts.push(cityData.source === 'osm-overpass' ? 'OSM' : 'Demo OSM');
+    sourceParts.push(
+      cityData.source === 'overture-osm-hybrid'
+        ? 'Overture + OSM'
+        : cityData.source === 'overture-pmtiles'
+          ? 'Overture'
+          : cityData.source === 'osm-overpass'
+            ? 'OSM'
+            : 'Demo OSM'
+    );
   }
 
   return {
