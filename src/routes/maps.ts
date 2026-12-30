@@ -16,6 +16,7 @@ import {
   buildMarkerPinsGeometries,
   buildTier1Preview,
   buildUnifiedMapMeshes,
+  buildWaterBackingPlateGeometry,
 } from '../map-engine/meshBuilder.js';
 import { fetchHybridMapFeatures } from '../map-engine/hybridProvider.js';
 import { fetchMapFeatures } from '../map-engine/overpass.js';
@@ -118,14 +119,18 @@ const mapRequestSchema = z.object({
   customPlatesY: z.number().int().min(1).max(8).optional(),
   markerMount: z.enum(['socket', 'raised']).default('socket'),
   mapProvider: z.enum(['hybrid', 'overpass', 'overture']).default('hybrid'),
-  filamentColorCount: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]).default(1),
+  filamentColorCount: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7)]).default(6),
+  printerProfile: z.enum(['x2d', 'p3c']).default('p3c'),
+  baseColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  waterColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   roadColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   buildingColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
   greeneryColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  detailsColorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
 });
 
 const exportRequestSchema = mapRequestSchema.extend({
-  format: z.enum(['3mf', 'stl', 'pins-stl', 'png', 'svg', 'json']),
+  format: z.enum(['3mf', 'x2d-layers', 'stl', 'pins-stl', 'png', 'svg', 'json']),
 });
 
 const searchQuerySchema = z.object({
@@ -376,9 +381,13 @@ export async function registerMapRoutes(
         markerMount: data.markerMount,
         mapProvider: data.mapProvider,
         filamentColorCount: data.filamentColorCount,
+        printerProfile: data.printerProfile,
+        baseColorHex: data.baseColorHex,
+        waterColorHex: data.waterColorHex,
         roadColorHex: data.roadColorHex,
         buildingColorHex: data.buildingColorHex,
         greeneryColorHex: data.greeneryColorHex,
+        detailsColorHex: data.detailsColorHex,
       };
 
       const previewKey = buildPreviewCacheKey(data.bounds, settings, opts.offlineMapFallback);
@@ -454,9 +463,13 @@ export async function registerMapRoutes(
         markerMount: data.markerMount,
         mapProvider: data.mapProvider,
         filamentColorCount: data.filamentColorCount,
+        printerProfile: data.printerProfile,
+        baseColorHex: data.baseColorHex,
+        waterColorHex: data.waterColorHex,
         roadColorHex: data.roadColorHex,
         buildingColorHex: data.buildingColorHex,
         greeneryColorHex: data.greeneryColorHex,
+        detailsColorHex: data.detailsColorHex,
       };
 
       const aspectRatio = frame.innerWidthMm / frame.innerHeightMm;
@@ -527,9 +540,13 @@ export async function registerMapRoutes(
         markerMount: data.markerMount,
         mapProvider: data.mapProvider,
         filamentColorCount: data.filamentColorCount,
+        printerProfile: data.printerProfile,
+        baseColorHex: data.baseColorHex,
+        waterColorHex: data.waterColorHex,
         roadColorHex: data.roadColorHex,
         buildingColorHex: data.buildingColorHex,
         greeneryColorHex: data.greeneryColorHex,
+        detailsColorHex: data.detailsColorHex,
       };
 
       const slug = slugifyFilename(settings.plaqueTitle || 'zmi-map');
@@ -590,49 +607,33 @@ export async function registerMapRoutes(
         frame,
         settings,
         data.bounds,
-        data.format === '3mf'
+        data.format === '3mf' || data.format === 'x2d-layers'
       );
       try {
+        const isNat = settings.colorStyle === 'natural';
+        const baseHex = settings.baseColorHex ?? material.hex;
+        const waterHex = settings.waterColorHex ?? (isNat ? '#2a7ab8' : '#1767a3');
+        const parkHex = isNat ? '#5a8f54' : (settings.greeneryColorHex ?? '#5a8f54');
+        const roadHex = isNat ? '#5e646c' : (settings.roadColorHex ?? '#5e646c');
+        const bldgHex = isNat ? '#9ea4ac' : (settings.buildingColorHex ?? '#9ea4ac');
+        const detailHex = isNat ? '#9ca49b' : (settings.detailsColorHex ?? '#9ca49b');
+        const markerHex = settings.markers?.[0]?.color ?? '#c83e37';
+
         if (data.format === '3mf') {
-          const fc = settings.filamentColorCount ?? 1;
-          const roadHex = fc >= 2 ? (settings.roadColorHex ?? material.roadHex) : material.hex;
-          const bldgHex = fc >= 3 ? (settings.buildingColorHex ?? material.hex) : material.hex;
-          const parkHex = fc >= 4 ? (settings.greeneryColorHex ?? material.parkHex) : material.hex;
-          const isNat = settings.colorStyle === 'natural';
           const parts: ThreeMfPart[] = [
-            { name: 'Base', geometry: built.baseGeometry, colorHex: material.hex },
-            {
-              name: 'Water',
-              geometry: built.waterGeometry,
-              colorHex: isNat ? '#2a7ab8' : material.hex,
-            },
-            {
-              name: 'Parks',
-              geometry: built.parksGeometry,
-              colorHex: isNat ? '#5a8f54' : parkHex,
-            },
-            {
-              name: 'Details',
-              geometry: built.detailsGeometry,
-              colorHex: isNat ? '#9ca49b' : material.hex,
-            },
-            {
-              name: 'Roads',
-              geometry: built.roadsGeometry,
-              colorHex: isNat ? '#5e646c' : roadHex,
-            },
-            {
-              name: 'Buildings',
-              geometry: built.buildingsGeometry,
-              colorHex: isNat ? '#9ea4ac' : bldgHex,
-            },
-            { name: 'Markers', geometry: built.markersGeometry, colorHex: '#c83e37' },
+            { name: 'Base', geometry: built.baseGeometry, colorHex: baseHex },
+            { name: 'Water', geometry: built.waterGeometry, colorHex: waterHex },
+            { name: 'Parks', geometry: built.parksGeometry, colorHex: parkHex },
+            { name: 'Details', geometry: built.detailsGeometry, colorHex: detailHex },
+            { name: 'Roads', geometry: built.roadsGeometry, colorHex: roadHex },
+            { name: 'Buildings', geometry: built.buildingsGeometry, colorHex: bldgHex },
+            { name: 'Markers', geometry: built.markersGeometry, colorHex: markerHex },
           ];
 
           if (!isMultiPlate) {
             const threeMfBuffer = buildMultiPart3mf(parts, `zmi_radionica-${slug}`);
             return reply
-              .header('Content-Disposition', `attachment; filename="${slug}.3mf"`)
+              .header('Content-Disposition', `attachment; filename="${slug}-p3c.3mf"`)
               .type('model/3mf')
               .send(threeMfBuffer);
           }
@@ -657,7 +658,7 @@ export async function registerMapRoutes(
             return reply
               .header(
                 'Content-Disposition',
-                `attachment; filename="${slug}-plates-${cols}x${rows}-3mf.zip"`
+                `attachment; filename="${slug}-p3c-plates-${cols}x${rows}-3mf.zip"`
               )
               .type('application/zip')
               .send(zipBuffer);
@@ -666,6 +667,141 @@ export async function registerMapRoutes(
               for (const tp of tile.parts) tp.geometry.dispose();
             }
           }
+        }
+
+        if (data.format === 'x2d-layers') {
+          // X2D grouped-plate export: separates easy drop-in sheets (Water backing + Pins)
+          // while keeping registered city/terrain features grouped together so tiny buildings
+          // and park patches never have to be hand-aligned one by one.
+          const zipEntries: Array<{ name: string; data: Buffer }> = [];
+
+          // 1. Water backing plate (when water cutout is enabled — full insert rectangle, zero alignment)
+          if (settings.layers.water && settings.waterCutout) {
+            const backingGeom = buildWaterBackingPlateGeometry(
+              frame.innerWidthMm,
+              frame.innerHeightMm,
+              1.0
+            );
+            try {
+              const backingParts: ThreeMfPart[] = [
+                { name: 'Water_Backing', geometry: backingGeom, colorHex: waterHex },
+              ];
+              if (!isMultiPlate) {
+                zipEntries.push({
+                  name: `01-water-backing.3mf`,
+                  data: buildMultiPart3mf(backingParts, `zmi_radionica-${slug}-water-backing`),
+                });
+              } else {
+                const backingTiles = splitNamedPartsIntoTiles(backingParts, frame);
+                try {
+                  for (const tile of backingTiles) {
+                    zipEntries.push({
+                      name: `01-water-backing-c${tile.col + 1}-r${tile.row + 1}.3mf`,
+                      data: buildMultiPart3mf(
+                        tile.parts,
+                        `zmi_radionica-${slug}-water-backing-c${tile.col + 1}-r${tile.row + 1}`
+                      ),
+                    });
+                  }
+                } finally {
+                  for (const tile of backingTiles) {
+                    for (const tp of tile.parts) tp.geometry.dispose();
+                  }
+                }
+              }
+            } finally {
+              backingGeom.dispose();
+            }
+          }
+
+          // 2. Main registered map relief (Base, Parks, Roads, Buildings + Details grouped to avoid tiny loose parts)
+          const mainParts: ThreeMfPart[] = [
+            { name: 'Base', geometry: built.baseGeometry, colorHex: baseHex },
+            ...(!settings.waterCutout
+              ? [{ name: 'Water', geometry: built.waterGeometry, colorHex: waterHex }]
+              : []),
+            { name: 'Parks', geometry: built.parksGeometry, colorHex: parkHex },
+            { name: 'Roads', geometry: built.roadsGeometry, colorHex: roadHex },
+            { name: 'Buildings', geometry: built.buildingsGeometry, colorHex: bldgHex },
+            // Group Details into Buildings color slot by default on X2D to save filament swaps
+            { name: 'Details', geometry: built.detailsGeometry, colorHex: bldgHex },
+            ...((settings.markerMount ?? 'socket') === 'raised'
+              ? [{ name: 'Markers', geometry: built.markersGeometry, colorHex: markerHex }]
+              : []),
+          ];
+
+          if (!isMultiPlate) {
+            zipEntries.push({
+              name: `02-map-relief.3mf`,
+              data: buildMultiPart3mf(mainParts, `zmi_radionica-${slug}-x2d`),
+            });
+          } else {
+            const mainTiles = splitNamedPartsIntoTiles(mainParts, frame);
+            try {
+              for (const tile of mainTiles) {
+                zipEntries.push({
+                  name: `02-map-relief-c${tile.col + 1}-r${tile.row + 1}.3mf`,
+                  data: buildMultiPart3mf(
+                    tile.parts,
+                    `zmi_radionica-${slug}-x2d-c${tile.col + 1}-r${tile.row + 1}`
+                  ),
+                });
+              }
+            } finally {
+              for (const tile of mainTiles) {
+                for (const tp of tile.parts) tp.geometry.dispose();
+              }
+            }
+          }
+
+          // 3. Separate upside-down Pins STL (zero purge tower, drop into pin holes)
+          if (settings.markers && settings.markers.length > 0) {
+            const pinGeoms = buildMarkerPinsGeometries(frame, settings);
+            try {
+              zipEntries.push({
+                name: `03-pins.stl`,
+                data: buildBinaryStl(
+                  pinGeoms,
+                  `zmi_radionica ${slug} pins (${frame.innerWidthMm}x${frame.innerHeightMm}mm)`
+                ),
+              });
+            } finally {
+              pinGeoms.forEach((g) => g.dispose());
+            }
+          }
+
+          const readme = [
+            `zhmy / zmi_radionica — X2D Grouped Layer Export`,
+            `Map: ${settings.plaqueTitle || slug}`,
+            `Insert size: ${frame.innerWidthMm} x ${frame.innerHeightMm} mm (${cols}x${rows} plates)`,
+            ``,
+            `Assigned Colors:`,
+            `  Base:       ${baseHex}`,
+            `  Water:      ${waterHex} (${settings.waterCutout ? 'Cutout backing sheet — 01-water-backing.3mf' : 'Printed solid on main plate'})`,
+            `  Parks:      ${parkHex}`,
+            `  Roads:      ${roadHex}`,
+            `  Buildings:  ${bldgHex} (Details grouped into Buildings slot to minimize swaps)`,
+            `  Markers:    ${markerHex} (${settings.markers?.length ?? 0} placed — 03-pins.stl printed upside-down)`,
+            ``,
+            `Assembly (Zero Alignment Hassle):`,
+            `  1. Drop 01-water-backing.3mf into the wooden frame first (if water cutout is ON).`,
+            `  2. Print 02-map-relief.3mf (all tiny buildings, parks & roads stay registered on one body).`,
+            `  3. Glue 03-pins.stl into the recessed pin sockets on the map.`,
+          ].join('\n');
+
+          zipEntries.push({
+            name: 'README-x2d-assembly.txt',
+            data: Buffer.from(readme, 'utf8'),
+          });
+
+          const zipBuffer = buildZipBuffer(zipEntries);
+          return reply
+            .header(
+              'Content-Disposition',
+              `attachment; filename="${slug}-x2d-layers.zip"`
+            )
+            .type('application/zip')
+            .send(zipBuffer);
         }
 
         if (data.format === 'stl') {

@@ -1,7 +1,8 @@
 export type MapMode = 'terrain' | 'city';
 export type MapProvider = 'hybrid' | 'overpass' | 'overture';
 export type ColorStyle = 'material' | 'natural';
-export type FilamentColorCount = 1 | 2 | 3 | 4;
+export type FilamentColorCount = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export type PrinterProfile = 'x2d' | 'p3c';
 export type MarkerIconId = 'pin' | 'home' | 'heart' | 'star' | 'flag' | 'anchor';
 export type MarkerMount = 'socket' | 'raised';
 
@@ -99,9 +100,13 @@ export interface FabricationSettings {
   markerMount?: MarkerMount;
   mapProvider?: MapProvider;
   filamentColorCount?: FilamentColorCount;
+  printerProfile?: PrinterProfile;
+  baseColorHex?: string;
+  waterColorHex?: string;
   roadColorHex?: string;
   buildingColorHex?: string;
   greeneryColorHex?: string;
+  detailsColorHex?: string;
 }
 
 export interface TerrainGrid {
