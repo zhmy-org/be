@@ -102,6 +102,8 @@ on:
         required: true
       DATABASE_URL:
         required: false
+      SESSION_SECRET:
+        required: false
 
 jobs:
   deploy:
@@ -137,6 +139,7 @@ jobs:
           AUTH_STORE: ${{ inputs.auth_store || 'memory' }}
           CORS_ORIGIN: ${{ inputs.cors_origin || '' }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
         run: |
           AUTH_FLAG="--allow-unauthenticated"
           if [[ "$ALLOW_UNAUTH" == "false" ]]; then
@@ -149,6 +152,9 @@ jobs:
           fi
           if [[ -n "$DATABASE_URL" ]]; then
             ENV_VARS="${ENV_VARS}|DATABASE_URL=${DATABASE_URL}"
+          fi
+          if [[ -n "$SESSION_SECRET" ]]; then
+            ENV_VARS="${ENV_VARS}|SESSION_SECRET=${SESSION_SECRET}"
           fi
 
           gcloud run deploy "$SERVICE_NAME" \

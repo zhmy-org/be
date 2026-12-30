@@ -9,6 +9,7 @@ export interface AppConfig {
   databaseUrl: string;
   sessionCookieName: string;
   sessionTtlHours: number;
+  sessionSecret: string;
   cookieSecure: boolean;
   seedAdminEmail: string;
   seedAdminPassword: string;
@@ -57,6 +58,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const explicitSecret = env.SESSION_SECRET?.trim() ?? '';
+  const sessionSecret =
+    explicitSecret ||
+    (authStore === 'memory'
+      ? `zhmy-mem-v1:${env.SEED_ADMIN_PASSWORD ?? 'dev-default-key'}`
+      : '');
+
   return {
     port: Number(env.PORT) || 4000,
     host: env.HOST?.trim() || '127.0.0.1',
@@ -66,6 +74,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     databaseUrl,
     sessionCookieName: env.SESSION_COOKIE_NAME?.trim() || 'zmi_session',
     sessionTtlHours: Math.max(1, Number(env.SESSION_TTL_HOURS) || 168),
+    sessionSecret,
     cookieSecure: parseBool(env.COOKIE_SECURE, false),
     seedAdminEmail: env.SEED_ADMIN_EMAIL?.trim() ?? '',
     seedAdminPassword: env.SEED_ADMIN_PASSWORD ?? '',

@@ -13,6 +13,7 @@ import {
   type UserRole,
   toPublicUser,
 } from '../auth/repository.js';
+import { signStatelessSessionToken } from '../auth/statelessToken.js';
 
 const registerSchema = z.object({
   email: z.string().trim().email().max(254),
@@ -32,6 +33,8 @@ export interface AuthRoutesOptions {
   sessionTtlHours: number;
   loginRateLimitMax: number;
   registerRateLimitMax: number;
+  statelessSecret?: string;
+  revokedTokenHashes?: Set<string>;
 }
 
 function setSessionCookie(
@@ -113,8 +116,10 @@ export async function registerAuthRoutes(
         throw err;
       }
 
-      const rawToken = generateSessionToken();
       const expiresAt = new Date(Date.now() + sessionTtlHours * 3600 * 1000);
+      const rawToken = opts.statelessSecret
+        ? signStatelessSessionToken(toPublicUser(user), expiresAt, opts.statelessSecret)
+        : generateSessionToken();
       await authRepo.createSession({
         tokenHash: hashSessionToken(rawToken),
         userId: user.id,
@@ -156,8 +161,10 @@ export async function registerAuthRoutes(
         return reply.code(401).send({ error: 'Invalid credentials' });
       }
 
-      const rawToken = generateSessionToken();
       const expiresAt = new Date(Date.now() + sessionTtlHours * 3600 * 1000);
+      const rawToken = opts.statelessSecret
+        ? signStatelessSessionToken(toPublicUser(user), expiresAt, opts.statelessSecret)
+        : generateSessionToken();
       await authRepo.createSession({
         tokenHash: hashSessionToken(rawToken),
         userId: user.id,
@@ -172,6 +179,7 @@ export async function registerAuthRoutes(
   app.post('/api/v1/auth/logout', async (request, reply) => {
     if (request.authSessionTokenHash) {
       await authRepo.deleteSessionByTokenHash(request.authSessionTokenHash);
+      opts.revokedTokenHashes?.add(request.authSessionTokenHash);
     }
     reply.clearCookie(cookieName, {
       httpOnly: true,

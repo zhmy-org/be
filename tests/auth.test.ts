@@ -252,4 +252,81 @@ describe('Auth, RBAC & security headers', () => {
 
     await app.close();
   });
+
+  it('keeps sessions valid across fresh Cloud Run instances via HMAC-signed stateless tokens while rejecting tampering and logout replays', async () => {
+    const sharedSecret = 'test-stateless-secret-value-123456';
+    const app1 = await buildApp({
+      authRepo: new MemoryAuthRepository(),
+      config: {
+        sessionCookieName: '__session',
+        sessionSecret: sharedSecret,
+        cookieSecure: false,
+      },
+    });
+    const app2 = await buildApp({
+      authRepo: new MemoryAuthRepository(),
+      config: {
+        sessionCookieName: '__session',
+        sessionSecret: sharedSecret,
+        cookieSecure: false,
+      },
+    });
+
+    try {
+      const reg = await app1.inject({
+        method: 'POST',
+        url: '/api/v1/auth/register',
+        payload: {
+          email: 'multi@example.com',
+          password: 'StrongPassword123!',
+          name: 'Multi Instance User',
+        },
+      });
+      expect(reg.statusCode).toBe(201);
+      const cookiePair = extractCookie(reg.headers['set-cookie']);
+      expect(cookiePair.startsWith('__session=v1.')).toBe(true);
+
+      // Fresh empty instance accepts the signed cookie
+      const meOnApp2 = await app2.inject({
+        method: 'GET',
+        url: '/api/v1/auth/me',
+        headers: { cookie: cookiePair },
+      });
+      expect(meOnApp2.statusCode).toBe(200);
+      expect(meOnApp2.json().user).toMatchObject({
+        email: 'multi@example.com',
+        name: 'Multi Instance User',
+        role: 'CUSTOMER',
+      });
+
+      // Tampering with signature or payload is rejected with 401
+      const lastChar = cookiePair[cookiePair.length - 1];
+      const flipped = lastChar === 'A' ? 'B' : 'A';
+      const tampered = cookiePair.slice(0, -1) + flipped;
+      const tamperedRes = await app2.inject({
+        method: 'GET',
+        url: '/api/v1/auth/me',
+        headers: { cookie: tampered },
+      });
+      expect(tamperedRes.statusCode).toBe(401);
+
+      // Logout on app2 revokes token hash so replay on app2 returns 401
+      const logoutRes = await app2.inject({
+        method: 'POST',
+        url: '/api/v1/auth/logout',
+        headers: { cookie: cookiePair },
+      });
+      expect(logoutRes.statusCode).toBe(204);
+
+      const replayRes = await app2.inject({
+        method: 'GET',
+        url: '/api/v1/auth/me',
+        headers: { cookie: cookiePair },
+      });
+      expect(replayRes.statusCode).toBe(401);
+    } finally {
+      await app1.close();
+      await app2.close();
+    }
+  });
 });
