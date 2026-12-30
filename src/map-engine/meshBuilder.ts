@@ -1305,18 +1305,22 @@ function buildUnifiedInternal(
   const vertColorsG = new Float32Array(cols * rows);
   const vertColorsB = new Float32Array(cols * rows);
   const tmpColor = new THREE.Color();
+  // Scale hypsometric elevation color stop range by real altitude relief so flat towns
+  // (e.g. Bela Crkva / Belgrade with ~20–80m span) never render alpine brown rock or snow-white peaks.
+  // Only genuine mountains (elevSpanM >= 550–650m) reach rocky/snowy stops.
+  const alpineScale = Math.min(1, Math.max(0.14, elevSpanM / 650));
   const urbanBlend =
-    hasElevation && settings.layers.buildings && elevSpanM < 60
-      ? 1 - elevSpanM / 60
+    hasElevation && settings.layers.buildings && elevSpanM < 180
+      ? 1 - elevSpanM / 180
       : 0;
 
   for (let i = 0; i < cols * rows; i++) {
     if (greenVertMask[i] === 1) {
       tmpColor.copy(COLOR_GREENERY);
     } else if (hasElevation) {
-      sampleHypsometricColor(normalizedHeights[i], tmpColor);
+      sampleHypsometricColor(normalizedHeights[i] * alpineScale, tmpColor);
       if (urbanBlend > 0) {
-        tmpColor.lerp(COLOR_URBAN_BASE, urbanBlend * 0.85);
+        tmpColor.lerp(COLOR_URBAN_BASE, urbanBlend * 0.82);
       }
     } else {
       tmpColor.copy(COLOR_URBAN_BASE);
@@ -2780,4 +2784,25 @@ export function buildTier1Preview(
     },
     layers,
   };
+}
+
+/**
+ * Watertight flat backing plate for water cutouts (drops directly behind the
+ * map insert inside the wooden frame rabbet with 0.4 mm total clearance).
+ */
+export function buildWaterBackingPlateGeometry(
+  innerWidthMm: number,
+  innerHeightMm: number,
+  thicknessMm = 1.0
+): THREE.BufferGeometry {
+  const w = Math.max(10, innerWidthMm - 0.4);
+  const h = Math.max(10, innerHeightMm - 0.4);
+  const t = Math.max(0.6, thicknessMm);
+  const box = new THREE.BoxGeometry(w, h, t);
+  box.translate(0, 0, t / 2);
+  const nonIndexed = box.toNonIndexed();
+  box.dispose();
+  nonIndexed.deleteAttribute('uv');
+  nonIndexed.deleteAttribute('normal');
+  return nonIndexed;
 }

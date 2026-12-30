@@ -15,6 +15,7 @@ import {
   buildMarkerPinsGeometries,
   buildTier1Preview,
   buildUnifiedMapMeshes,
+  buildWaterBackingPlateGeometry,
 } from '../src/map-engine/meshBuilder.js';
 import { analyzePrintability } from '../src/map-engine/printabilityCheck.js';
 import { mergeOvertureAndOsm } from '../src/map-engine/hybridProvider.js';
@@ -2104,5 +2105,135 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
     expect(merged.greeneryLines).toHaveLength(1);
     expect(merged.details).toHaveLength(2);
     expect(merged.walls).toHaveLength(1);
+  });
+
+  it('prevents alpine brown/snow colors on flat towns (e.g. Bela Crkva) and exports P3C 7-color 3MF + X2D grouped layers ZIP', async () => {
+    // 1. Flat town (65m span) must not produce snow-white alpine peaks
+    const frame = resolveFrameSize('25x25')!;
+    const flatW = 24;
+    const flatH = 24;
+    const elevations = new Float32Array(flatW * flatH);
+    for (let i = 0; i < elevations.length; i++) {
+      elevations[i] = 80 + (i / (elevations.length - 1)) * 65;
+    }
+    const flatGrid: TerrainGrid = {
+      width: flatW,
+      height: flatH,
+      elevations,
+      minElevation: 80,
+      maxElevation: 145,
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      source: 'aws-terrarium',
+    };
+    const flatBuilt = buildUnifiedMapMeshes(
+      flatGrid,
+      null,
+      frame,
+      {
+        mode: 'city',
+        frameSizeId: '25x25',
+        woodFinishId: 'oak',
+        reliefMaterialId: 'pla-ivory',
+        baseThicknessMm: 1.8,
+        maxReliefHeightMm: 14,
+        exaggeration: 1.4,
+        smoothing: 0,
+        resolution: 24,
+        contourLayers: 8,
+        buildingScale: 1.0,
+        plaqueTitle: 'Bela Crkva',
+        plaqueSubtitle: '',
+        layers: { elevation: true, water: true, greenery: true, roads: true, buildings: true },
+        colorStyle: 'natural',
+        waterCutout: true,
+      },
+      SAMPLE_MAP_PAYLOAD.bounds
+    );
+    try {
+      const colAttr = flatBuilt.baseGeometry.getAttribute('color');
+      expect(colAttr).toBeTruthy();
+      let maxSnowPixels = 0;
+      for (let i = 0; i < colAttr.count; i++) {
+        if (colAttr.getX(i) > 0.9 && colAttr.getY(i) > 0.9 && colAttr.getZ(i) > 0.9) {
+          maxSnowPixels++;
+        }
+      }
+      expect(maxSnowPixels).toBe(0);
+    } finally {
+      flatBuilt.allExportGeometries.forEach((g) => g.dispose());
+    }
+
+    // 2. Water backing plate must be watertight 2-manifold
+    const backing = buildWaterBackingPlateGeometry(190, 190, 1.0);
+    try {
+      expect(countGeometryManifoldDefects(backing)).toEqual({
+        open: 0,
+        nonManifold: 0,
+        reversedPairs: 0,
+      });
+    } finally {
+      backing.dispose();
+    }
+
+    // 3. P3C custom layer colors in 3MF + X2D grouped layers ZIP via HTTP route
+    const { app, login } = await setupAppWithUsers();
+    try {
+      const cookie = await login('admin@example.com', 'AdminPass123!');
+      const customPayload = {
+        ...SAMPLE_MAP_PAYLOAD,
+        colorStyle: 'material',
+        waterCutout: true,
+        baseColorHex: '#2c3035',
+        waterColorHex: '#1d7fa3',
+        greeneryColorHex: '#395744',
+        roadColorHex: '#cfa247',
+        buildingColorHex: '#f4f1ea',
+        detailsColorHex: '#c85a32',
+        markers: [
+          {
+            id: 'm1',
+            icon: 'pin',
+            lat: 44.82,
+            lng: 20.454,
+            color: '#c83e37',
+            sizeMm: 12,
+            heightMm: 4,
+          },
+        ],
+      };
+
+      const p3cRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/maps/export',
+        headers: { cookie },
+        payload: { ...customPayload, format: '3mf' },
+      });
+      expect(p3cRes.statusCode).toBe(200);
+      expect(p3cRes.headers['content-type']).toContain('model/3mf');
+      const p3cBuf = p3cRes.rawPayload;
+      expect(p3cBuf[0]).toBe(0x50);
+      expect(p3cBuf[1]).toBe(0x4b);
+      const p3cEntries = unzipEntries(p3cBuf);
+      const p3cModelXml = p3cEntries.get('3D/3dmodel.model')?.toString('utf8') ?? '';
+      expect(p3cModelXml.toUpperCase()).toContain('#2C3035');
+      expect(p3cModelXml.toUpperCase()).toContain('#CFA247');
+      expect(p3cModelXml.toUpperCase()).toContain('#F4F1EA');
+
+      const x2dRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/admin/maps/export',
+        headers: { cookie },
+        payload: { ...customPayload, format: 'x2d-layers' },
+      });
+      expect(x2dRes.statusCode).toBe(200);
+      expect(x2dRes.headers['content-type']).toContain('application/zip');
+      const zipStr = x2dRes.rawPayload.toString('latin1');
+      expect(zipStr).toContain('01-water-backing.3mf');
+      expect(zipStr).toContain('02-map-relief.3mf');
+      expect(zipStr).toContain('03-pins.stl');
+      expect(zipStr).toContain('README-x2d-assembly.txt');
+    } finally {
+      await app.close();
+    }
   });
 });

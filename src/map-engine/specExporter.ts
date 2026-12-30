@@ -27,27 +27,21 @@ export function buildWorkshopJobSpec(params: {
     mode: settings.mode,
     layers: settings.layers,
     colorStyle: settings.colorStyle,
+    printerProfile: settings.printerProfile ?? 'p3c',
     filamentColors: {
       style: settings.colorStyle,
-      count: settings.colorStyle === 'natural' ? 'natural' : (settings.filamentColorCount ?? 1),
-      baseHex: material.hex,
-      roadHex:
-        (settings.filamentColorCount ?? 1) >= 2
-          ? (settings.roadColorHex ?? material.roadHex)
-          : material.hex,
-      buildingHex:
-        (settings.filamentColorCount ?? 1) >= 3
-          ? (settings.buildingColorHex ?? material.hex)
-          : material.hex,
-      greeneryHex:
-        (settings.filamentColorCount ?? 1) >= 4
-          ? (settings.greeneryColorHex ?? material.parkHex)
-          : material.hex,
+      count: settings.colorStyle === 'natural' ? 'natural' : (settings.filamentColorCount ?? 6),
+      baseHex: settings.baseColorHex ?? material.hex,
+      waterHex: settings.waterColorHex ?? (settings.colorStyle === 'natural' ? '#2a7ab8' : '#1767a3'),
+      roadHex: settings.roadColorHex ?? material.roadHex,
+      buildingHex: settings.buildingColorHex ?? '#9ea4ac',
+      greeneryHex: settings.greeneryColorHex ?? material.parkHex,
+      detailsHex: settings.detailsColorHex ?? '#9ca49b',
     },
     waterCutout: settings.waterCutout,
     waterBackingNote:
       settings.waterCutout && settings.layers.water
-        ? 'Water features are cut completely through to Z=0. Place a glossy blue acrylic, foil, or epoxy backing sheet matching innerInsertWidthMm x innerInsertHeightMm beneath the relief.'
+        ? `Water features are cut completely through to Z=0. Place a backing plate/sheet in ${settings.waterColorHex ?? '#1767a3'} matching innerInsertWidthMm x innerInsertHeightMm beneath the relief (included as 01-water-backing.3mf in X2D grouped export).`
         : null,
     plaque: {
       title: settings.plaqueTitle,
