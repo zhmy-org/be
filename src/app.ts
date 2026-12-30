@@ -75,7 +75,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return payload;
   });
 
-  app.addHook('preHandler', createSessionHook(authRepo, config.sessionCookieName));
+  const revokedTokenHashes = new Set<string>();
+  app.addHook(
+    'preHandler',
+    createSessionHook(
+      authRepo,
+      config.sessionCookieName,
+      config.sessionSecret,
+      revokedTokenHashes
+    )
+  );
 
   // Periodically prune expired sessions (SIG-036)
   const cleanupMs = options.sessionCleanupIntervalMs ?? 15 * 60 * 1000;
@@ -83,6 +92,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     cleanupMs > 0
       ? globalThis.setInterval(() => {
           void authRepo.deleteExpiredSessions(new Date()).catch(() => undefined);
+          if (revokedTokenHashes.size > 10000) {
+            revokedTokenHashes.clear();
+          }
         }, cleanupMs)
       : null;
   cleanupTimer?.unref();
@@ -104,10 +116,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     sessionTtlHours: config.sessionTtlHours,
     loginRateLimitMax: options.loginRateLimitMax ?? 10,
     registerRateLimitMax: options.registerRateLimitMax ?? 10,
+    statelessSecret: config.sessionSecret,
+    revokedTokenHashes,
   });
 
   await registerMapRoutes(app, {
-    previewRateLimitMax: options.previewRateLimitMax ?? 30,
+    previewRateLimitMax: options.previewRateLimitMax ?? 60,
     searchRateLimitMax: options.searchRateLimitMax ?? 20,
     offlineMapFallback: options.offlineMapFallback ?? false,
   });
