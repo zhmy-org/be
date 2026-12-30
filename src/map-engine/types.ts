@@ -135,14 +135,19 @@ export type BuildingRoofShape =
   | 'round'
   | 'onion'
   | 'conical'
-  | 'saltbox';
+  | 'saltbox'
+  | 'skillion';
 
 export interface CityBuilding {
   id: string;
   polygon: NormalizedPoint[];
   holes?: NormalizedPoint[][];
   heightMeters: number;
+  minHeightMeters?: number;
   roofShape?: BuildingRoofShape;
+  roofHeightMeters?: number;
+  roofDirectionDeg?: number;
+  isPart?: boolean;
 }
 
 export interface CityRoad {

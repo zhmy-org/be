@@ -156,7 +156,8 @@ function mergeLineList<T extends { points: NormalizedPoint[] }>(
  * exact roof:shape tags, fortress walls, pitches, parking, pools, cliffs, tree rows).
  */
 export function mergeOvertureAndOsm(overture: CityData, osm: CityData): CityData {
-  // 1. Buildings: enrich matching Overture footprints with OSM roofShape, append missing OSM buildings
+  // 1. Buildings: enrich matching Overture footprints with OSM roof metadata, append missing OSM buildings,
+  // and prevent OSM parent shells from burying Overture's detailed building_parts.
   const buildings: CityBuilding[] = overture.buildings.map((b) => ({ ...b }));
   const B_GRID = 32;
   const bGrid: number[][] = Array.from({ length: B_GRID * B_GRID }, () => []);
@@ -164,7 +165,11 @@ export function mergeOvertureAndOsm(overture: CityData, osm: CityData): CityData
     poly: b.polygon,
     box: polyBBox(b.polygon),
     c: polyCentroid(b.polygon),
+    heightMeters: b.heightMeters,
+    minHeightMeters: b.minHeightMeters ?? 0,
+    isPart: Boolean(b.isPart),
   }));
+  const overturePartCentroids = bMeta.filter((m) => m.isPart).map((m) => m.c);
 
   for (let i = 0; i < bMeta.length; i++) {
     const box = bMeta[i].box;
@@ -181,14 +186,35 @@ export function mergeOvertureAndOsm(overture: CityData, osm: CityData): CityData
 
   for (const ob of osm.buildings) {
     if (ob.polygon.length < 3) continue;
+    if (!ob.isPart && overturePartCentroids.length >= 2) {
+      const obBox = polyBBox(ob.polygon);
+      let enclosedParts = 0;
+      for (let i = 0; i < overturePartCentroids.length; i++) {
+        const pc = overturePartCentroids[i];
+        if (pointInPoly(pc.x, pc.y, ob.polygon, obBox)) {
+          enclosedParts++;
+          if (enclosedParts >= 2) break;
+        }
+      }
+      if (enclosedParts >= 2) continue;
+    }
+
     const c = polyCentroid(ob.polygon);
     const gx = Math.max(0, Math.min(B_GRID - 1, Math.floor(c.x * B_GRID)));
     const gy = Math.max(0, Math.min(B_GRID - 1, Math.floor(c.y * B_GRID)));
     const cell = bGrid[gy * B_GRID + gx];
     let matchedIdx = -1;
+    const obMinH = ob.minHeightMeters ?? 0;
     for (let k = 0; k < cell.length; k++) {
       const idx = cell[k];
       const ref = bMeta[idx];
+      if (
+        (ob.isPart || ref.isPart) &&
+        (Math.abs(ref.heightMeters - ob.heightMeters) > 12 ||
+          Math.abs(ref.minHeightMeters - obMinH) > 10)
+      ) {
+        continue;
+      }
       if (
         Math.hypot(c.x - ref.c.x, c.y - ref.c.y) <= 0.0008 ||
         pointInPoly(c.x, c.y, ref.poly, ref.box)
@@ -200,6 +226,12 @@ export function mergeOvertureAndOsm(overture: CityData, osm: CityData): CityData
     if (matchedIdx !== -1) {
       if (!buildings[matchedIdx].roofShape && ob.roofShape) {
         buildings[matchedIdx].roofShape = ob.roofShape;
+      }
+      if (buildings[matchedIdx].roofHeightMeters === undefined && ob.roofHeightMeters !== undefined) {
+        buildings[matchedIdx].roofHeightMeters = ob.roofHeightMeters;
+      }
+      if (buildings[matchedIdx].roofDirectionDeg === undefined && ob.roofDirectionDeg !== undefined) {
+        buildings[matchedIdx].roofDirectionDeg = ob.roofDirectionDeg;
       }
     } else if (buildings.length < MAX_HYBRID_BUILDINGS) {
       buildings.push(ob);

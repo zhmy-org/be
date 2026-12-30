@@ -335,6 +335,7 @@ const VALID_ROOF_SHAPES = new Set<BuildingRoofShape>([
   'onion',
   'conical',
   'saltbox',
+  'skillion',
 ]);
 
 function normalizeRoofShape(raw: unknown): BuildingRoofShape | undefined {
@@ -487,10 +488,12 @@ export async function fetchOvertureMapFeatures(
     const detailLines: CityDetailLine[] = [];
     const walls: CityWall[] = [];
 
-    // 1. Collect ALL buildings & building parts across every tile (no West->East early cutoff)
-    for (const { t, vt } of bldgTilesRes) {
-      if (!vt) continue;
-      for (const layerName of ['building', 'building_part']) {
+    // 1. Collect ALL building_part features across every tile FIRST so we know every parent building_id
+    // that has detailed 3D parts, then collect building outlines (skipping has_parts shells that would bury parts).
+    const buildingsWithParts = new Set<string>();
+    for (const layerName of ['building_part', 'building'] as const) {
+      for (const { t, vt } of bldgTilesRes) {
+        if (!vt) continue;
         const lyr = vt.layers[layerName];
         if (!lyr) continue;
         for (let i = 0; i < lyr.length; i++) {
@@ -499,20 +502,51 @@ export async function fetchOvertureMapFeatures(
           const p = f.properties;
           if (p.is_underground === true) continue;
           const rawId = typeof p.id === 'string' ? p.id : null;
+          if (layerName === 'building_part' && typeof p.building_id === 'string' && p.building_id) {
+            buildingsWithParts.add(p.building_id);
+          }
+          if (layerName === 'building' && p.has_parts === true && rawId && buildingsWithParts.has(rawId)) {
+            continue;
+          }
           const fid = rawId ?? `${t.z}-${t.x}-${t.y}-${layerName}-${i}`;
 
           let heightMeters: number;
           if (typeof p.height === 'number' && Number.isFinite(p.height) && p.height > 0) {
-            heightMeters = Math.min(220, p.height);
+            heightMeters = Math.min(900, p.height);
           } else if (
             typeof p.num_floors === 'number' &&
             Number.isFinite(p.num_floors) &&
             p.num_floors > 0
           ) {
-            heightMeters = Math.min(220, p.num_floors * 3.2);
+            heightMeters = Math.min(900, p.num_floors * 3.2);
           } else {
             heightMeters = hashBuildingFallbackHeight(fid);
           }
+
+          let minHeightMeters: number | undefined;
+          if (typeof p.min_height === 'number' && Number.isFinite(p.min_height) && p.min_height > 0) {
+            const clamped = Math.min(heightMeters - 0.5, p.min_height);
+            if (clamped > 0) minHeightMeters = clamped;
+          } else if (
+            typeof p.min_floors === 'number' &&
+            Number.isFinite(p.min_floors) &&
+            p.min_floors > 0
+          ) {
+            const clamped = Math.min(heightMeters - 0.5, p.min_floors * 3.2);
+            if (clamped > 0) minHeightMeters = clamped;
+          }
+
+          const roofHeightMeters =
+            typeof p.roof_height === 'number' && Number.isFinite(p.roof_height) && p.roof_height > 0
+              ? Math.min(heightMeters, p.roof_height)
+              : undefined;
+
+          const roofDirectionDeg =
+            typeof p.roof_direction === 'number' && Number.isFinite(p.roof_direction)
+              ? ((p.roof_direction % 360) + 360) % 360
+              : undefined;
+
+          const isPart = layerName === 'building_part' || undefined;
 
           const polys = classifyRings(f.loadGeometry());
           for (let pi = 0; pi < polys.length; pi++) {
@@ -539,7 +573,7 @@ export async function fetchOvertureMapFeatures(
             }
             cx /= clippedOuter.length;
             cy /= clippedOuter.length;
-            const geomKey = `${Math.round(cx * 10000)},${Math.round(cy * 10000)},${clippedOuter.length}`;
+            const geomKey = `${layerName}|${Math.round(cx * 10000)},${Math.round(cy * 10000)},${clippedOuter.length},${Math.round(heightMeters)},${Math.round(minHeightMeters ?? 0)}`;
             if (seenBuildingGeom.has(geomKey)) continue;
 
             seenBuildingIds.add(dedupeKey);
@@ -565,7 +599,11 @@ export async function fetchOvertureMapFeatures(
                 polygon: clippedOuter,
                 holes: holes.length > 0 ? holes : undefined,
                 heightMeters,
+                minHeightMeters,
                 roofShape,
+                roofHeightMeters,
+                roofDirectionDeg,
+                isPart,
               },
               area: polygonAbsArea(clippedOuter),
             });
@@ -577,7 +615,12 @@ export async function fetchOvertureMapFeatures(
     const buildings =
       rawBuildings.length > MAX_BUILDINGS
         ? rawBuildings
-            .sort((a, b) => b.area - a.area)
+            .sort((a, b) => {
+              const pa = a.building.isPart || a.building.heightMeters >= 40 ? 1 : 0;
+              const pb = b.building.isPart || b.building.heightMeters >= 40 ? 1 : 0;
+              if (pb !== pa) return pb - pa;
+              return b.area - a.area;
+            })
             .slice(0, MAX_BUILDINGS)
             .map((entry) => entry.building)
         : rawBuildings.map((entry) => entry.building);

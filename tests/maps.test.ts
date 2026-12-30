@@ -19,7 +19,11 @@ import {
 } from '../src/map-engine/meshBuilder.js';
 import { analyzePrintability } from '../src/map-engine/printabilityCheck.js';
 import { mergeOvertureAndOsm } from '../src/map-engine/hybridProvider.js';
-import { assembleMultipolygonRings, buildOverpassQuery } from '../src/map-engine/overpass.js';
+import {
+  assembleMultipolygonRings,
+  buildOverpassQuery,
+  filterParentBuildingsWithParts,
+} from '../src/map-engine/overpass.js';
 import {
   clipPolygonToUnitBox,
   clipPolylineToBox,
@@ -2234,6 +2238,197 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       expect(zipStr).toContain('README-x2d-assembly.txt');
     } finally {
       await app.close();
+    }
+  });
+
+  it('renders S3DB multi-part landmarks (e.g. Eiffel Tower) without parent shell burial, preserves stacked skillion/dome/spire tiers watertight, and keeps roads under elevated decks', () => {
+    // 1. filterParentBuildingsWithParts omits parent shell enclosing >= 2 parts
+    const parentShell = {
+      id: 'parent-eiffel',
+      heightMeters: 330,
+      roofShape: 'pyramidal' as const,
+      polygon: [
+        { x: 0.4, y: 0.4 },
+        { x: 0.6, y: 0.4 },
+        { x: 0.6, y: 0.6 },
+        { x: 0.4, y: 0.6 },
+      ],
+    };
+    // Concave L-shaped leg with skillion roof sloped outward
+    const concaveLeg = {
+      id: 'leg-se',
+      isPart: true,
+      heightMeters: 57.63,
+      minHeightMeters: 4,
+      roofShape: 'skillion' as const,
+      roofHeightMeters: 53.63,
+      roofDirectionDeg: 134,
+      polygon: [
+        { x: 0.51, y: 0.51 },
+        { x: 0.55, y: 0.51 },
+        { x: 0.55, y: 0.53 },
+        { x: 0.535, y: 0.53 },
+        { x: 0.535, y: 0.56 },
+        { x: 0.51, y: 0.56 },
+      ],
+    };
+    const deck1 = {
+      id: 'deck-1',
+      isPart: true,
+      heightMeters: 64,
+      minHeightMeters: 57.63,
+      roofShape: 'flat' as const,
+      polygon: [
+        { x: 0.45, y: 0.45 },
+        { x: 0.55, y: 0.45 },
+        { x: 0.55, y: 0.55 },
+        { x: 0.45, y: 0.55 },
+      ],
+      holes: [
+        [
+          { x: 0.48, y: 0.48 },
+          { x: 0.52, y: 0.48 },
+          { x: 0.52, y: 0.52 },
+          { x: 0.48, y: 0.52 },
+        ],
+      ],
+    };
+    const upperShaft = {
+      id: 'shaft-upper',
+      isPart: true,
+      heightMeters: 276.13,
+      minHeightMeters: 115.73,
+      roofShape: 'skillion' as const,
+      roofHeightMeters: 157.4,
+      roofDirectionDeg: 224,
+      polygon: [
+        { x: 0.48, y: 0.48 },
+        { x: 0.52, y: 0.48 },
+        { x: 0.52, y: 0.52 },
+        { x: 0.48, y: 0.52 },
+      ],
+    };
+    const topDome = {
+      id: 'top-3',
+      isPart: true,
+      heightMeters: 300,
+      minHeightMeters: 276.13,
+      roofShape: 'dome' as const,
+      roofHeightMeters: 10,
+      polygon: [
+        { x: 0.488, y: 0.488 },
+        { x: 0.512, y: 0.488 },
+        { x: 0.512, y: 0.512 },
+        { x: 0.488, y: 0.512 },
+      ],
+    };
+    const spire = {
+      id: 'spire',
+      isPart: true,
+      heightMeters: 330,
+      minHeightMeters: 300,
+      roofShape: 'flat' as const,
+      polygon: [
+        { x: 0.496, y: 0.496 },
+        { x: 0.504, y: 0.496 },
+        { x: 0.504, y: 0.504 },
+        { x: 0.496, y: 0.504 },
+      ],
+    };
+    const neighborBlock = {
+      id: 'neighbor-1',
+      heightMeters: 20,
+      polygon: [
+        { x: 0.1, y: 0.1 },
+        { x: 0.2, y: 0.1 },
+        { x: 0.2, y: 0.2 },
+        { x: 0.1, y: 0.2 },
+      ],
+    };
+
+    const filtered = filterParentBuildingsWithParts([
+      parentShell,
+      concaveLeg,
+      deck1,
+      upperShaft,
+      topDome,
+      spire,
+      neighborBlock,
+    ]);
+    expect(filtered.find((b) => b.id === 'parent-eiffel')).toBeUndefined();
+    expect(filtered.find((b) => b.id === 'neighbor-1')).toBeDefined();
+    expect(filtered.filter((b) => b.isPart).length).toBe(5);
+
+    // 2. mergeOvertureAndOsm keeps stacked tiers at different heights & blocks OSM parent shell
+    const ovData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      buildings: [concaveLeg, deck1, upperShaft, topDome, spire, neighborBlock],
+      roads: [
+        {
+          id: 'under-deck-path',
+          tier: 'footway',
+          points: [
+            { x: 0.35, y: 0.5 },
+            { x: 0.65, y: 0.5 },
+          ],
+        },
+      ],
+      water: [],
+      parks: [],
+      source: 'overture-pmtiles',
+    };
+    const osmData: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      buildings: [
+        { ...parentShell, id: 'osm-parent-shell' },
+        { ...upperShaft, id: 'osm-stacked-tier', heightMeters: 120, minHeightMeters: 115.7 },
+      ],
+      roads: [],
+      water: [],
+      parks: [],
+      source: 'osm-overpass',
+    };
+    const merged = mergeOvertureAndOsm(ovData, osmData);
+    expect(merged.buildings.find((b) => b.id === 'osm-parent-shell')).toBeUndefined();
+    expect(merged.buildings.find((b) => b.id === 'osm-stacked-tier')).toBeDefined();
+
+    // 3. buildUnifiedMapMeshes produces watertight geometry, full landmark spire height, and keeps footpath under elevated deck
+    const frame = resolveFrameSize('25x25')!;
+    const built = buildUnifiedMapMeshes(
+      null,
+      ovData,
+      frame,
+      {
+        mode: 'city',
+        frameSizeId: '25x25',
+        woodFinishId: 'oak',
+        reliefMaterialId: 'pla-ivory',
+        baseThicknessMm: 1.8,
+        maxReliefHeightMm: 14,
+        exaggeration: 1.0,
+        smoothing: 0,
+        resolution: 24,
+        contourLayers: 8,
+        buildingScale: 1.0,
+        plaqueTitle: 'Tour Eiffel',
+        plaqueSubtitle: '',
+        layers: { elevation: false, water: true, greenery: true, roads: true, buildings: true },
+        colorStyle: 'natural',
+        waterCutout: false,
+      },
+      SAMPLE_MAP_PAYLOAD.bounds
+    );
+    try {
+      expect(countGeometryManifoldDefects(built.buildingsGeometry)).toEqual({
+        open: 0,
+        nonManifold: 0,
+        reversedPairs: 0,
+      });
+      expect(built.totalThicknessMm).toBeGreaterThan(18);
+      const roadPos = built.roadsGeometry.getAttribute('position');
+      expect(roadPos && roadPos.count).toBeGreaterThan(0);
+    } finally {
+      built.allExportGeometries.forEach((g) => g.dispose());
     }
   });
 });

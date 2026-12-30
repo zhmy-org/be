@@ -199,11 +199,100 @@ const DETAIL_COLOR_HEX: Record<CityDetailKind, string> = {
   stadium: '#b8865c',
 };
 
+function buildWatertightSkillionPrism(
+  pts: THREE.Vector2[],
+  holeRings: THREE.Vector2[][],
+  zBottom: number,
+  zTop: number,
+  roofHMm: number,
+  roofDirectionDeg?: number
+): THREE.BufferGeometry | null {
+  if (pts.length < 3) return null;
+  const rad = ((roofDirectionDeg ?? 0) * Math.PI) / 180;
+  // +X = East, +Y = North
+  const dx = Math.sin(rad);
+  const dy = Math.cos(rad);
+
+  let minProj = Infinity;
+  let maxProj = -Infinity;
+  for (const p of pts) {
+    const proj = p.x * dx + p.y * dy;
+    if (proj < minProj) minProj = proj;
+    if (proj > maxProj) maxProj = proj;
+  }
+  const span = maxProj - minProj;
+  if (span < 1e-3) return null;
+
+  const zEaves = Math.max(zBottom + 0.25, zTop - Math.max(0.25, roofHMm));
+  const zAt = (p: THREE.Vector2): number => {
+    const t = Math.max(0, Math.min(1, (p.x * dx + p.y * dy - minProj) / span));
+    return zTop - t * (zTop - zEaves);
+  };
+
+  const faces = THREE.ShapeUtils.triangulateShape(pts, holeRings);
+  if (faces.length === 0) return null;
+
+  const all2d: THREE.Vector2[] = [...pts];
+  for (const h of holeRings) {
+    all2d.push(...h);
+  }
+
+  const tris: number[] = [];
+  const pushTri = (
+    ax: number, ay: number, az: number,
+    bx: number, by: number, bz: number,
+    px: number, py: number, pz: number
+  ) => {
+    tris.push(ax, ay, az, bx, by, bz, px, py, pz);
+  };
+
+  for (const [raw0, raw1, raw2] of faces) {
+    const a = all2d[raw0];
+    let b = all2d[raw1];
+    let c = all2d[raw2];
+    const cross2d = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if (Math.abs(cross2d) < 1e-9) continue;
+    if (cross2d < 0) {
+      const tmp = b;
+      b = c;
+      c = tmp;
+    }
+    // Top sloped cap (CCW, normal +Zish)
+    pushTri(a.x, a.y, zAt(a), b.x, b.y, zAt(b), c.x, c.y, zAt(c));
+    // Bottom flat cap (CW, normal -Z)
+    pushTri(a.x, a.y, zBottom, c.x, c.y, zBottom, b.x, b.y, zBottom);
+  }
+
+  const emitRingWalls = (ring: THREE.Vector2[]) => {
+    const n = ring.length;
+    for (let i = 0; i < n; i++) {
+      const a = ring[i];
+      const b = ring[(i + 1) % n];
+      const za = zAt(a);
+      const zb = zAt(b);
+      pushTri(a.x, a.y, zBottom, b.x, b.y, zBottom, b.x, b.y, zb);
+      pushTri(a.x, a.y, zBottom, b.x, b.y, zb, a.x, a.y, za);
+    }
+  };
+
+  emitRingWalls(pts);
+  for (const h of holeRings) {
+    emitRingWalls(h);
+  }
+
+  if (tris.length < 36) return null;
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(tris), 3));
+  geom.computeVertexNormals();
+  return geom;
+}
+
 function buildWatertightRoofedPrism(
   pts: THREE.Vector2[],
   zBottom: number,
   zTop: number,
-  roofShape: BuildingRoofShape
+  roofShape: BuildingRoofShape,
+  roofHMm?: number
 ): THREE.BufferGeometry | null {
   const n = pts.length;
   if (n < 3) return null;
@@ -234,7 +323,12 @@ function buildWatertightRoofedPrism(
 
   const wallDepth = Math.max(0.2, zTop - zBottom);
   const minSpan = Math.min(maxX - minX, maxY - minY);
-  const roofH = Math.max(0.8, Math.min(3.2, Math.min(minSpan * 0.35, wallDepth * 0.45)));
+  const hasExplicitRoofH = roofHMm !== undefined && roofHMm > 0.1;
+  const effRoofH = hasExplicitRoofH
+    ? Math.min(roofHMm, wallDepth * 0.92)
+    : Math.max(0.8, Math.min(3.2, Math.min(minSpan * 0.35, wallDepth * 0.45)));
+  const zWallTop = hasExplicitRoofH ? Math.max(zBottom + 0.25, zTop - effRoofH) : zTop;
+  const roofPeakZ = zWallTop + effRoofH;
 
   const tris: number[] = [];
   const pushTri = (
@@ -252,12 +346,12 @@ function buildWatertightRoofedPrism(
     pushTri(cx, cy, zBottom, b.x, b.y, zBottom, a.x, a.y, zBottom);
   }
 
-  // Vertical side walls zBottom -> zTop (outward normal)
+  // Vertical side walls zBottom -> zWallTop (outward normal)
   for (let i = 0; i < n; i++) {
     const a = pts[i];
     const b = pts[(i + 1) % n];
-    pushTri(a.x, a.y, zBottom, b.x, b.y, zBottom, b.x, b.y, zTop);
-    pushTri(a.x, a.y, zBottom, b.x, b.y, zTop, a.x, a.y, zTop);
+    pushTri(a.x, a.y, zBottom, b.x, b.y, zBottom, b.x, b.y, zWallTop);
+    pushTri(a.x, a.y, zBottom, b.x, b.y, zWallTop, a.x, a.y, zWallTop);
   }
 
   const makeScaledRing = (scale: number, z: number): Array<{ x: number; y: number; z: number }> =>
@@ -282,19 +376,19 @@ function buildWatertightRoofedPrism(
     }
   };
 
-  const baseRing = pts.map((p) => ({ x: p.x, y: p.y, z: zTop }));
+  const baseRing = pts.map((p) => ({ x: p.x, y: p.y, z: zWallTop }));
   if (roofShape === 'dome' || roofShape === 'onion' || roofShape === 'round') {
-    const r1 = makeScaledRing(0.78, zTop + roofH * 0.52);
-    const r2 = makeScaledRing(0.44, zTop + roofH * 0.86);
+    const r1 = makeScaledRing(0.78, zWallTop + effRoofH * 0.52);
+    const r2 = makeScaledRing(0.44, zWallTop + effRoofH * 0.86);
     emitBand(baseRing, r1);
     emitBand(r1, r2);
     for (let i = 0; i < n; i++) {
       const a = r2[i];
       const b = r2[(i + 1) % n];
-      pushTri(a.x, a.y, a.z, b.x, b.y, b.z, cx, cy, zTop + roofH);
+      pushTri(a.x, a.y, a.z, b.x, b.y, b.z, cx, cy, roofPeakZ);
     }
   } else if (roofShape === 'mansard') {
-    const topRing = makeScaledRing(0.68, zTop + roofH * 0.72);
+    const topRing = makeScaledRing(0.68, zWallTop + effRoofH * 0.72);
     emitBand(baseRing, topRing);
     for (let i = 0; i < n; i++) {
       const a = topRing[i];
@@ -331,21 +425,21 @@ function buildWatertightRoofedPrism(
       return {
         x: cx + pu * ux + pv * vx,
         y: cy + pu * uy + pv * vy,
-        z: zTop + roofH,
+        z: roofPeakZ,
       };
     });
     emitBand(baseRing, ridgeRing);
     for (let i = 0; i < n; i++) {
       const a = ridgeRing[i];
       const b = ridgeRing[(i + 1) % n];
-      pushTri(a.x, a.y, a.z, b.x, b.y, b.z, cx, cy, zTop + roofH);
+      pushTri(a.x, a.y, a.z, b.x, b.y, b.z, cx, cy, roofPeakZ);
     }
   } else {
     // pyramidal / conical
     for (let i = 0; i < n; i++) {
       const a = baseRing[i];
       const b = baseRing[(i + 1) % n];
-      pushTri(a.x, a.y, a.z, b.x, b.y, b.z, cx, cy, zTop + roofH);
+      pushTri(a.x, a.y, a.z, b.x, b.y, b.z, cx, cy, roofPeakZ);
     }
   }
 
@@ -385,7 +479,9 @@ function createPolygonPrism(
   zBottom: number,
   depth: number,
   holes?: NormalizedPoint[][],
-  roofShape?: BuildingRoofShape
+  roofShape?: BuildingRoofShape,
+  roofHeightMm?: number,
+  roofDirectionDeg?: number
 ): THREE.BufferGeometry | null {
   if (polygon.length < 3 || depth <= 0.05) return null;
 
@@ -395,11 +491,11 @@ function createPolygonPrism(
       const x = (p.x - 0.5) * widthMm;
       const y = (0.5 - p.y) * heightMm;
       const prev = out[out.length - 1];
-      if (!prev || Math.hypot(prev.x - x, prev.y - y) > 0.15) {
+      if (!prev || Math.hypot(prev.x - x, prev.y - y) > 0.08) {
         out.push(new THREE.Vector2(x, y));
       }
     }
-    if (out.length >= 2 && out[0].distanceTo(out[out.length - 1]) < 0.15) {
+    if (out.length >= 2 && out[0].distanceTo(out[out.length - 1]) < 0.08) {
       out.pop();
     }
     // Remove consecutive collinear vertices that can trigger degenerate earcut/side walls
@@ -464,24 +560,31 @@ function createPolygonPrism(
   if (pts.length < 3) return null;
 
   let area2 = signedAreaVec2(pts);
-  if (Math.abs(area2) < 0.25) return null;
+  if (Math.abs(area2) < 0.1) return null;
   if (area2 < 0) {
     pts.reverse();
     area2 = -area2;
   }
 
+  const validHoles: THREE.Vector2[][] = [];
+  if (holes && holes.length > 0) {
+    for (const holeRing of holes) {
+      const holePts = toCleanVec2(holeRing);
+      if (holePts.length < 3) continue;
+      const holeArea2 = signedAreaVec2(holePts);
+      if (Math.abs(holeArea2) < 0.1) continue;
+      if (holeArea2 > 0) holePts.reverse();
+      if (holePts.every((hp) => pointInVec2Ring(hp, pts))) {
+        validHoles.push(holePts);
+      }
+    }
+  }
+
   const extrudeWithHoles = (withHoles: boolean): THREE.BufferGeometry => {
     const shape = new THREE.Shape(pts);
-    if (withHoles && holes && holes.length > 0) {
-      for (const holeRing of holes) {
-        const holePts = toCleanVec2(holeRing);
-        if (holePts.length < 3) continue;
-        const holeArea2 = signedAreaVec2(holePts);
-        if (Math.abs(holeArea2) < 0.25) continue;
-        if (holeArea2 > 0) holePts.reverse();
-        if (holePts.every((hp) => pointInVec2Ring(hp, pts))) {
-          shape.holes.push(new THREE.Path(holePts));
-        }
+    if (withHoles && validHoles.length > 0) {
+      for (const holePts of validHoles) {
+        shape.holes.push(new THREE.Path(holePts));
       }
     }
     return new THREE.ExtrudeGeometry(shape, {
@@ -491,8 +594,29 @@ function createPolygonPrism(
     });
   };
 
-  if (roofShape && roofShape !== 'flat' && (!holes || holes.length === 0)) {
-    const roofed = buildWatertightRoofedPrism(pts, zBottom, zBottom + depth, roofShape);
+  if (roofShape === 'skillion') {
+    const skillion = buildWatertightSkillionPrism(
+      pts,
+      validHoles,
+      zBottom,
+      zBottom + depth,
+      roofHeightMm ?? depth * 0.5,
+      roofDirectionDeg
+    );
+    if (skillion) {
+      if (isPrismWatertight(skillion)) {
+        return skillion;
+      }
+      skillion.dispose();
+    }
+  } else if (roofShape && roofShape !== 'flat' && validHoles.length === 0) {
+    const roofed = buildWatertightRoofedPrism(
+      pts,
+      zBottom,
+      zBottom + depth,
+      roofShape,
+      roofHeightMm
+    );
     if (roofed) {
       if (isPrismWatertight(roofed)) {
         return roofed;
@@ -1986,6 +2110,7 @@ function buildUnifiedInternal(
   if (settings.layers.buildings && cityData && cityData.buildings.length > 0) {
     for (let i = 0; i < BLDG_GRID_N * BLDG_GRID_N; i++) bldgGrid.push([]);
     for (const b of cityData.buildings) {
+      if ((b.minHeightMeters ?? 0) >= 3.5) continue;
       if (isCentroidInWater(b.polygon)) continue;
       if (isPolygonNearSocket(b.polygon)) continue;
       if (b.polygon.length < 3) continue;
@@ -2333,9 +2458,13 @@ function buildUnifiedInternal(
     for (const b of cityData.buildings) {
       if (b.heightMeters > maxBuildingH) maxBuildingH = b.heightMeters;
     }
-    const scaleFactor =
-      (settings.maxReliefHeightMm / Math.max(15, maxBuildingH)) *
-      settings.buildingScale;
+    const isLandmarkSkyline = maxBuildingH > 80;
+    const targetPeakMm = isLandmarkSkyline
+      ? Math.min(32, Math.max(4, settings.maxReliefHeightMm * 1.55 * settings.buildingScale))
+      : settings.maxReliefHeightMm * 1.15;
+    const scaleFactor = isLandmarkSkyline
+      ? targetPeakMm / maxBuildingH
+      : (settings.maxReliefHeightMm / Math.max(15, maxBuildingH)) * settings.buildingScale;
 
     for (const b of cityData.buildings) {
       if (isCentroidInWater(b.polygon)) continue;
@@ -2347,16 +2476,31 @@ function buildUnifiedInternal(
         if (z < minZ) minZ = z;
         if (z > maxZ) maxZ = z;
       }
-      const hMm = Math.min(
-        settings.maxReliefHeightMm * 1.15,
-        Math.max(2.0, b.heightMeters * scaleFactor)
-      );
-      const zBottom = openShell
+      const zGround = openShell
         ? Math.max(0.05, minZ - 0.6)
         : multiPartMode
           ? Math.max(0.3, minZ - 0.5)
           : 0;
-      const topZ = maxZ + hMm;
+      let zBottom: number;
+      let topZ: number;
+      if (b.isPart) {
+        const topAboveMm = Math.max(0.45, Math.min(targetPeakMm, b.heightMeters * scaleFactor));
+        const minAboveMm =
+          b.minHeightMeters && b.minHeightMeters > 0
+            ? Math.min(topAboveMm - 0.35, b.minHeightMeters * scaleFactor)
+            : 0;
+        zBottom = minAboveMm > 0.15 ? Math.max(zGround, maxZ + minAboveMm - 0.25) : zGround;
+        topZ = Math.max(zBottom + 0.4, maxZ + topAboveMm);
+      } else {
+        const minStandaloneMm = isLandmarkSkyline ? 1.35 : 2.0;
+        const hMm = Math.min(targetPeakMm, Math.max(minStandaloneMm, b.heightMeters * scaleFactor));
+        zBottom = zGround;
+        topZ = maxZ + hMm;
+      }
+      const roofHeightMm =
+        b.roofHeightMeters && b.roofHeightMeters > 0
+          ? b.roofHeightMeters * scaleFactor
+          : undefined;
       const g = createPolygonPrism(
         b.polygon,
         widthMm,
@@ -2364,7 +2508,9 @@ function buildUnifiedInternal(
         zBottom,
         topZ - zBottom,
         b.holes,
-        b.roofShape
+        b.roofShape,
+        roofHeightMm,
+        b.roofDirectionDeg
       );
       if (g) {
         buildingItems.push({ geom: g, colorHex: '#9ea4ac' });
