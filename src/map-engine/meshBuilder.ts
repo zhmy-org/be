@@ -642,6 +642,290 @@ function createPolygonPrism(
   return geom;
 }
 
+function buildTerrainConformingPrism(
+  polygon: NormalizedPoint[],
+  widthMm: number,
+  heightMm: number,
+  sampleZ: (nx: number, ny: number) => number,
+  heightAboveMm: number,
+  zBottomFn: (nx: number, ny: number) => number,
+  holes?: NormalizedPoint[][],
+  maxEdgeMm = 4.0,
+  maxTris = 900
+): THREE.BufferGeometry | null {
+  if (polygon.length < 3) return null;
+
+  const toCleanVec2 = (ring: NormalizedPoint[]): THREE.Vector2[] => {
+    const out: THREE.Vector2[] = [];
+    for (const p of ring) {
+      const x = (p.x - 0.5) * widthMm;
+      const y = (0.5 - p.y) * heightMm;
+      const prev = out[out.length - 1];
+      if (!prev || Math.hypot(prev.x - x, prev.y - y) > 0.08) {
+        out.push(new THREE.Vector2(x, y));
+      }
+    }
+    if (out.length >= 2 && out[0].distanceTo(out[out.length - 1]) < 0.08) {
+      out.pop();
+    }
+    let changed = true;
+    while (changed && out.length >= 3) {
+      changed = false;
+      const next: THREE.Vector2[] = [];
+      for (let i = 0; i < out.length; i++) {
+        const a = out[(i + out.length - 1) % out.length];
+        const b = out[i];
+        const c = out[(i + 1) % out.length];
+        const abx = b.x - a.x;
+        const aby = b.y - a.y;
+        const bcx = c.x - b.x;
+        const bcy = c.y - b.y;
+        const cross = Math.abs(abx * bcy - aby * bcx);
+        const lenProd = Math.hypot(abx, aby) * Math.hypot(bcx, bcy);
+        if (lenProd < 1e-8 || cross < 2e-3 * lenProd) {
+          changed = true;
+          continue;
+        }
+        next.push(b);
+      }
+      if (changed) {
+        out.length = 0;
+        out.push(...next);
+      }
+    }
+    return out;
+  };
+
+  const pts = toCleanVec2(polygon);
+  if (pts.length < 3) return null;
+  let area2 = signedAreaVec2(pts);
+  if (Math.abs(area2) < 0.1) return null;
+  if (area2 < 0) {
+    pts.reverse();
+    area2 = -area2;
+  }
+
+  const validHoles: THREE.Vector2[][] = [];
+  if (holes && holes.length > 0) {
+    for (const holeRing of holes) {
+      const holePts = toCleanVec2(holeRing);
+      if (holePts.length < 3) continue;
+      const holeArea2 = signedAreaVec2(holePts);
+      if (Math.abs(holeArea2) < 0.1) continue;
+      if (holeArea2 > 0) holePts.reverse();
+      if (holePts.every((hp) => pointInVec2Ring(hp, pts))) {
+        validHoles.push(holePts);
+      }
+    }
+  }
+
+  const faces = THREE.ShapeUtils.triangulateShape(pts, validHoles);
+  if (faces.length === 0) return null;
+
+  const all2d: THREE.Vector2[] = [...pts];
+  for (const h of validHoles) {
+    all2d.push(...h);
+  }
+
+  const verts: Array<{ x: number; y: number }> = [];
+  const vertMap = new Map<string, number>();
+  const getOrAddVert = (x: number, y: number): number => {
+    const k = `${Math.round(x * 10000)},${Math.round(y * 10000)}`;
+    const existing = vertMap.get(k);
+    if (existing !== undefined) return existing;
+    const id = verts.length;
+    verts.push({ x, y });
+    vertMap.set(k, id);
+    return id;
+  };
+
+  let tris: Array<[number, number, number]> = [];
+  for (const [r0, r1, r2] of faces) {
+    const a = all2d[r0];
+    const b = all2d[r1];
+    const c = all2d[r2];
+    const cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if (Math.abs(cross) <= 1e-8) continue;
+    const ia = getOrAddVert(a.x, a.y);
+    let ib = getOrAddVert(b.x, b.y);
+    let ic = getOrAddVert(c.x, c.y);
+    if (ia === ib || ib === ic || ic === ia) continue;
+    if (cross < 0) {
+      const tmp = ib;
+      ib = ic;
+      ic = tmp;
+    }
+    tris.push([ia, ib, ic]);
+  }
+  if (tris.length === 0) return null;
+
+  const edgeTooLong = (u: number, v: number): boolean => {
+    const dx = verts[v].x - verts[u].x;
+    const dy = verts[v].y - verts[u].y;
+    return dx * dx + dy * dy > maxEdgeMm * maxEdgeMm;
+  };
+
+  // Up to 4 full conformal edge-split passes — NEVER break mid-pass so adjacent triangles never form T-junctions
+  for (let pass = 0; pass < 4; pass++) {
+    if (tris.length >= maxTris) break;
+    const midCache = new Map<string, number>();
+    const getMid = (u: number, v: number): number => {
+      const key = u < v ? `${u}|${v}` : `${v}|${u}`;
+      const existing = midCache.get(key);
+      if (existing !== undefined) return existing;
+      const mx = (verts[u].x + verts[v].x) * 0.5;
+      const my = (verts[u].y + verts[v].y) * 0.5;
+      const id = getOrAddVert(mx, my);
+      midCache.set(key, id);
+      return id;
+    };
+
+    const nextTris: Array<[number, number, number]> = [];
+    let didSplit = false;
+    for (let i = 0; i < tris.length; i++) {
+      const [a, b, c] = tris[i];
+      const s0 = edgeTooLong(a, b);
+      const s1 = edgeTooLong(b, c);
+      const s2 = edgeTooLong(c, a);
+      const count = (s0 ? 1 : 0) + (s1 ? 1 : 0) + (s2 ? 1 : 0);
+      if (count === 0) {
+        nextTris.push([a, b, c]);
+      } else if (count === 1) {
+        didSplit = true;
+        let p0 = a;
+        let p1 = b;
+        let p2 = c;
+        if (s1) {
+          p0 = b;
+          p1 = c;
+          p2 = a;
+        } else if (s2) {
+          p0 = c;
+          p1 = a;
+          p2 = b;
+        }
+        const m = getMid(p0, p1);
+        nextTris.push([p0, m, p2], [m, p1, p2]);
+      } else if (count === 2) {
+        didSplit = true;
+        let p0 = a;
+        let p1 = b;
+        let p2 = c;
+        // Rotate so unsplit edge is (p2, p0)
+        if (!s0) {
+          p0 = b;
+          p1 = c;
+          p2 = a;
+        } else if (!s1) {
+          p0 = c;
+          p1 = a;
+          p2 = b;
+        }
+        const m0 = getMid(p0, p1);
+        const m1 = getMid(p1, p2);
+        nextTris.push([p0, m0, p2], [m0, p1, m1], [m0, m1, p2]);
+      } else {
+        didSplit = true;
+        const m0 = getMid(a, b);
+        const m1 = getMid(b, c);
+        const m2 = getMid(c, a);
+        nextTris.push([a, m0, m2], [m0, b, m1], [m2, m1, c], [m0, m1, m2]);
+      }
+    }
+    tris = nextTris;
+    if (!didSplit) break;
+  }
+
+  const zTop = new Float32Array(verts.length);
+  const zBot = new Float32Array(verts.length);
+  for (let i = 0; i < verts.length; i++) {
+    const nx = verts[i].x / widthMm + 0.5;
+    const ny = 0.5 - verts[i].y / heightMm;
+    const top = sampleZ(nx, ny) + heightAboveMm;
+    zTop[i] = top;
+    zBot[i] = Math.min(top - 0.25, zBottomFn(nx, ny));
+  }
+
+  const dirSet = new Set<string>();
+  for (let i = 0; i < tris.length; i++) {
+    const [a, b, c] = tris[i];
+    dirSet.add(`${a}->${b}`);
+    dirSet.add(`${b}->${c}`);
+    dirSet.add(`${c}->${a}`);
+  }
+
+  const outTris: number[] = [];
+  const pushTri = (
+    ax: number, ay: number, az: number,
+    bx: number, by: number, bz: number,
+    cx: number, cy: number, cz: number
+  ) => {
+    outTris.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+  };
+
+  for (let i = 0; i < tris.length; i++) {
+    const [a, b, c] = tris[i];
+    const va = verts[a];
+    const vb = verts[b];
+    const vc = verts[c];
+    pushTri(va.x, va.y, zTop[a], vb.x, vb.y, zTop[b], vc.x, vc.y, zTop[c]);
+    pushTri(va.x, va.y, zBot[a], vc.x, vc.y, zBot[c], vb.x, vb.y, zBot[b]);
+  }
+
+  for (let i = 0; i < tris.length; i++) {
+    const [a, b, c] = tris[i];
+    for (const [u, v] of [
+      [a, b],
+      [b, c],
+      [c, a],
+    ]) {
+      if (!dirSet.has(`${v}->${u}`)) {
+        const vu = verts[u];
+        const vv = verts[v];
+        pushTri(vu.x, vu.y, zBot[u], vv.x, vv.y, zBot[v], vv.x, vv.y, zTop[v]);
+        pushTri(vu.x, vu.y, zBot[u], vv.x, vv.y, zTop[v], vu.x, vu.y, zTop[u]);
+      }
+    }
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(outTris), 3));
+  geom.computeVertexNormals();
+
+  // Verify watertightness before returning
+  const pos = geom.getAttribute('position') as THREE.BufferAttribute;
+  const arr = pos.array as ArrayLike<number>;
+  const edgeCounts = new Map<string, number>();
+  const q = (v: number) => Math.round(v * 1000);
+  const vk = (x: number, y: number, z: number) => `${q(x)},${q(y)},${q(z)}`;
+  for (let t = 0; t < Math.floor(pos.count / 3); t++) {
+    const i = t * 9;
+    const a = vk(arr[i], arr[i + 1], arr[i + 2]);
+    const b = vk(arr[i + 3], arr[i + 4], arr[i + 5]);
+    const c = vk(arr[i + 6], arr[i + 7], arr[i + 8]);
+    if (a === b || b === c || a === c) continue;
+    for (const [u, v] of [
+      [a, b],
+      [b, c],
+      [c, a],
+    ]) {
+      const uk = u < v ? `${u}|${v}` : `${v}|${u}`;
+      edgeCounts.set(uk, (edgeCounts.get(uk) ?? 0) + 1);
+    }
+  }
+  if (edgeCounts.size === 0) {
+    geom.dispose();
+    return null;
+  }
+  for (const cnt of edgeCounts.values()) {
+    if (cnt !== 2) {
+      geom.dispose();
+      return null;
+    }
+  }
+  return geom;
+}
+
 interface PolyBBox {
   poly: NormalizedPoint[];
   minX: number;
@@ -737,10 +1021,34 @@ function createSlopedRoadRibbon(
   heightAboveMm: number,
   sinkBelowMm = 0.5,
   sampleBotZ?: (nx: number, ny: number) => number,
-  skipSegment?: (ax: number, ay: number, bx: number, by: number) => boolean
+  skipSegment?: (ax: number, ay: number, bx: number, by: number) => boolean,
+  subdivideMaxMm = 0
 ): THREE.BufferGeometry | null {
   if (points.length < 2) return null;
+  let workPoints = points;
+  if (subdivideMaxMm > 0) {
+    const sub: NormalizedPoint[] = [points[0]];
+    for (let i = 0; i < points.length - 1; i++) {
+      const p0 = points[i];
+      const p1 = points[i + 1];
+      const lenMm = Math.hypot((p1.x - p0.x) * widthMm, (p1.y - p0.y) * heightMm);
+      if (lenMm > subdivideMaxMm) {
+        const steps = Math.min(64, Math.ceil(lenMm / subdivideMaxMm));
+        for (let s = 1; s < steps; s++) {
+          const t = s / steps;
+          sub.push({
+            x: p0.x + (p1.x - p0.x) * t,
+            y: p0.y + (p1.y - p0.y) * t,
+          });
+        }
+      }
+      sub.push(p1);
+    }
+    workPoints = sub;
+  }
+
   const halfW = roadWidthMm / 2;
+  const botSink = Math.max(sinkBelowMm, 0.65);
   const segTris: number[] = [];
   const segShellIds: number[] = [];
   const localSeenSegs = new Set<string>();
@@ -762,9 +1070,9 @@ function createSlopedRoadRibbon(
     segShellIds.push(sid, sid, sid);
   };
 
-  for (let i = 0; i < points.length - 1; i++) {
-    const p0 = points[i];
-    const p1 = points[i + 1];
+  for (let i = 0; i < workPoints.length - 1; i++) {
+    const p0 = workPoints[i];
+    const p1 = workPoints[i + 1];
     const ax = (p0.x - 0.5) * widthMm;
     const ay = (0.5 - p0.y) * heightMm;
     const bx = (p1.x - 0.5) * widthMm;
@@ -785,26 +1093,6 @@ function createSlopedRoadRibbon(
     const ex = (dx / len) * (halfW * 0.35);
     const ey = (dy / len) * (halfW * 0.35);
 
-    const za = sampleZ(p0.x, p0.y);
-    const zb = sampleZ(p1.x, p1.y);
-    const zaTop = za + heightAboveMm;
-    const zbTop = zb + heightAboveMm;
-    const midX = (p0.x + p1.x) * 0.5;
-    const midY = (p0.y + p1.y) * 0.5;
-    const midBot = sampleBotZ ? sampleBotZ(midX, midY) : -1;
-    const zaBot =
-      sampleBotZ
-        ? midBot > 0
-          ? Math.max(0.25, za - sinkBelowMm)
-          : midBot
-        : Math.max(0.05, za - sinkBelowMm);
-    const zbBot =
-      sampleBotZ
-        ? midBot > 0
-          ? Math.max(0.25, zb - sinkBelowMm)
-          : midBot
-        : Math.max(0.05, zb - sinkBelowMm);
-
     const aLx = ax - ex + nx;
     const aLy = ay - ey + ny;
     const aRx = ax - ex - nx;
@@ -813,6 +1101,34 @@ function createSlopedRoadRibbon(
     const bLy = by + ey + ny;
     const bRx = bx + ex - nx;
     const bRy = by + ey - ny;
+
+    const zaC = sampleZ(p0.x, p0.y);
+    const zaL = sampleZ(aLx / widthMm + 0.5, 0.5 - aLy / heightMm);
+    const zaR = sampleZ(aRx / widthMm + 0.5, 0.5 - aRy / heightMm);
+    const zbC = sampleZ(p1.x, p1.y);
+    const zbL = sampleZ(bLx / widthMm + 0.5, 0.5 - bLy / heightMm);
+    const zbR = sampleZ(bRx / widthMm + 0.5, 0.5 - bRy / heightMm);
+    const midX = (p0.x + p1.x) * 0.5;
+    const midY = (p0.y + p1.y) * 0.5;
+    const zMid = sampleZ(midX, midY);
+
+    const zaTop = Math.max(zaC, zaL, zaR, zMid) + heightAboveMm;
+    const zbTop = Math.max(zbC, zbL, zbR, zMid) + heightAboveMm;
+    const zaMin = Math.min(zaC, zaL, zaR);
+    const zbMin = Math.min(zbC, zbL, zbR);
+    const midBot = sampleBotZ ? sampleBotZ(midX, midY) : -1;
+    const zaBot =
+      sampleBotZ
+        ? midBot > 0
+          ? Math.max(0.25, zaMin - botSink)
+          : midBot
+        : Math.max(0.05, zaMin - botSink);
+    const zbBot =
+      sampleBotZ
+        ? midBot > 0
+          ? Math.max(0.25, zbMin - botSink)
+          : midBot
+        : Math.max(0.05, zbMin - botSink);
     const sid = nextSegShell++;
 
     pushTri(aLx, aLy, zaTop, aRx, aRy, zaTop, bRx, bRy, zbTop, sid);
@@ -1936,6 +2252,15 @@ function buildUnifiedInternal(
     return false;
   };
 
+  const terrainRibbonSubdivideMm = hasElevation ? (openShell ? 3.5 : 2.5) : 0;
+  const terrainPolyMaxEdgeMm = openShell ? 5.0 : 3.5;
+  const terrainPolyMaxTris = openShell ? 500 : 1000;
+  const parkBotZFn = openShell
+    ? (nx: number, ny: number) => Math.max(0.05, sampleZ(nx, ny) - 0.3)
+    : multiPartMode
+      ? (nx: number, ny: number) => Math.max(0.3, sampleZ(nx, ny) - 0.5)
+      : () => 0;
+
   const parkParts: THREE.BufferGeometry[] = [];
   if (
     settings.layers.greenery &&
@@ -1945,25 +2270,41 @@ function buildUnifiedInternal(
     for (const p of cityData.parks) {
       if (isCentroidInWater(p.polygon)) continue;
       if (isPolygonNearSocket(p.polygon)) continue;
-      let minZ = baseMm;
-      let maxZ = baseMm;
+      let g: THREE.BufferGeometry | null = null;
       if (hasElevation) {
-        minZ = Infinity;
-        maxZ = -Infinity;
-        for (const pt of p.polygon) {
-          const z = sampleZ(pt.x, pt.y);
-          if (z < minZ) minZ = z;
-          if (z > maxZ) maxZ = z;
-        }
+        g = buildTerrainConformingPrism(
+          p.polygon,
+          widthMm,
+          heightMm,
+          sampleZ,
+          0.35,
+          parkBotZFn,
+          p.holes,
+          terrainPolyMaxEdgeMm,
+          terrainPolyMaxTris
+        );
       }
-      const zBottom = openShell
-        ? Math.max(0.05, minZ - 0.3)
-        : multiPartMode
-          ? Math.max(0.3, minZ - 0.5)
-          : 0;
-      const topZ = (hasElevation ? maxZ * 0.65 + minZ * 0.35 : baseMm) + 0.35;
-      const depth = Math.max(0.35, topZ - zBottom);
-      const g = createPolygonPrism(p.polygon, widthMm, heightMm, zBottom, depth);
+      if (!g) {
+        let minZ = baseMm;
+        let maxZ = baseMm;
+        if (hasElevation) {
+          minZ = Infinity;
+          maxZ = -Infinity;
+          for (const pt of p.polygon) {
+            const z = sampleZ(pt.x, pt.y);
+            if (z < minZ) minZ = z;
+            if (z > maxZ) maxZ = z;
+          }
+        }
+        const zBottom = openShell
+          ? Math.max(0.05, minZ - 0.3)
+          : multiPartMode
+            ? Math.max(0.3, minZ - 0.5)
+            : 0;
+        const topZ = (hasElevation ? maxZ * 0.65 + minZ * 0.35 : baseMm) + 0.35;
+        const depth = Math.max(0.35, topZ - zBottom);
+        g = createPolygonPrism(p.polygon, widthMm, heightMm, zBottom, depth, p.holes);
+      }
       if (g) parkParts.push(g);
     }
     const greenLineBotZ = openShell
@@ -1981,7 +2322,9 @@ function buildUnifiedInternal(
         sampleZ,
         0.85,
         0.5,
-        greenLineBotZ
+        greenLineBotZ,
+        undefined,
+        terrainRibbonSubdivideMm
       );
       if (g) parkParts.push(g);
     }
@@ -1997,30 +2340,46 @@ function buildUnifiedInternal(
       const isPier = d.kind === 'pier';
       if (!isPier && isCentroidInWater(d.polygon)) continue;
       if (isPolygonNearSocket(d.polygon)) continue;
-      let minZ = Infinity;
-      let maxZ = -Infinity;
-      for (const p of d.polygon) {
-        const z = sampleZ(p.x, p.y);
-        if (z < minZ) minZ = z;
-        if (z > maxZ) maxZ = z;
-      }
       const hAbove = DETAIL_HEIGHT_MM[d.kind];
-      const zBottom = openShell
-        ? Math.max(0.05, minZ - 0.3)
-        : isPier
-          ? 0
-          : multiPartMode
-            ? Math.max(0.3, minZ - 0.5)
-            : 0;
-      const topZ = (isPier ? Math.max(baseMm, minZ) : hasElevation ? maxZ : baseMm) + hAbove;
-      const g = createPolygonPrism(
-        d.polygon,
-        widthMm,
-        heightMm,
-        zBottom,
-        Math.max(0.25, topZ - zBottom),
-        d.holes
-      );
+      let g: THREE.BufferGeometry | null = null;
+      if (hasElevation && !isPier) {
+        g = buildTerrainConformingPrism(
+          d.polygon,
+          widthMm,
+          heightMm,
+          sampleZ,
+          hAbove,
+          parkBotZFn,
+          d.holes,
+          terrainPolyMaxEdgeMm,
+          terrainPolyMaxTris
+        );
+      }
+      if (!g) {
+        let minZ = Infinity;
+        let maxZ = -Infinity;
+        for (const p of d.polygon) {
+          const z = sampleZ(p.x, p.y);
+          if (z < minZ) minZ = z;
+          if (z > maxZ) maxZ = z;
+        }
+        const zBottom = openShell
+          ? Math.max(0.05, minZ - 0.3)
+          : isPier
+            ? 0
+            : multiPartMode
+              ? Math.max(0.3, minZ - 0.5)
+              : 0;
+        const topZ = (isPier ? Math.max(baseMm, minZ) : hasElevation ? maxZ : baseMm) + hAbove;
+        g = createPolygonPrism(
+          d.polygon,
+          widthMm,
+          heightMm,
+          zBottom,
+          Math.max(0.25, topZ - zBottom),
+          d.holes
+        );
+      }
       if (g) detailItems.push({ geom: g, colorHex: DETAIL_COLOR_HEX[d.kind] });
     }
 
@@ -2045,7 +2404,9 @@ function buildUnifiedInternal(
         sampleZ,
         hAbove,
         0.5,
-        botFn
+        botFn,
+        undefined,
+        isPier ? 0 : terrainRibbonSubdivideMm
       );
       if (g) detailItems.push({ geom: g, colorHex });
     }
@@ -2346,9 +2707,9 @@ function buildUnifiedInternal(
               : road.tier === 'rail'
                 ? 1.15
                 : road.tier === 'service'
-                  ? 0.85
+                  ? 0.9
                   : road.tier === 'footway'
-                    ? 0.65
+                    ? 0.75
                     : 1.05;
       const roadColorHex =
         road.tier === 'rail'
@@ -2388,7 +2749,8 @@ function buildUnifiedInternal(
             roadH,
             0.5,
             groundBotZ,
-            makeSkipRoadSeg
+            makeSkipRoadSeg,
+            terrainRibbonSubdivideMm
           );
           if (g) roadItems.push({ geom: g, colorHex: roadColorHex });
         }
@@ -2402,7 +2764,8 @@ function buildUnifiedInternal(
           roadH,
           0.5,
           bridgeSampleBotZ,
-          makeSkipRoadSeg
+          makeSkipRoadSeg,
+          0
         );
         if (g) roadItems.push({ geom: g, colorHex: roadColorHex });
       } else {
@@ -2417,7 +2780,8 @@ function buildUnifiedInternal(
             roadH,
             0.5,
             groundBotZ,
-            makeSkipRoadSeg
+            makeSkipRoadSeg,
+            terrainRibbonSubdivideMm
           );
           if (g) roadItems.push({ geom: g, colorHex: roadColorHex });
         }
@@ -2561,7 +2925,9 @@ function buildUnifiedInternal(
           sampleZ,
           wHeight,
           0.5,
-          wallBotZ
+          wallBotZ,
+          undefined,
+          terrainRibbonSubdivideMm
         );
         if (g) buildingItems.push({ geom: g, colorHex: wColor });
       }

@@ -2431,4 +2431,159 @@ describe('Protected Map Preview (Tier 1), Search Proxy, Hardening & Admin Export
       built.allExportGeometries.forEach((g) => g.dispose());
     }
   });
+
+  it('conforms parks and details to sloped terrain and subdivides roads/paths so nothing overlaps on hills', () => {
+    const frame = resolveFrameSize('25x25')!;
+    const w = 32;
+    const h = 32;
+    const elevations = new Float32Array(w * h);
+    let minE = Infinity;
+    let maxE = -Infinity;
+    for (let r = 0; r < h; r++) {
+      const ny = r / (h - 1);
+      for (let c = 0; c < w; c++) {
+        const nx = c / (w - 1);
+        // 50m ramp north-to-south + mid-hill bump so flat slabs would severely overlap downhill paths
+        const bump = Math.exp(-((nx - 0.5) ** 2 + (ny - 0.5) ** 2) / 0.04) * 28;
+        const e = 30 + (1 - ny) * 50 + bump;
+        elevations[r * w + c] = e;
+        if (e < minE) minE = e;
+        if (e > maxE) maxE = e;
+      }
+    }
+    const slopedGrid: TerrainGrid = {
+      width: w,
+      height: h,
+      elevations,
+      minElevation: minE,
+      maxElevation: maxE,
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      source: 'aws-terrarium',
+    };
+    const city: CityData = {
+      bounds: SAMPLE_MAP_PAYLOAD.bounds,
+      buildings: [],
+      parks: [
+        {
+          id: 'hill-park',
+          polygon: [
+            { x: 0.15, y: 0.15 },
+            { x: 0.85, y: 0.15 },
+            { x: 0.85, y: 0.85 },
+            { x: 0.15, y: 0.85 },
+          ],
+        },
+      ],
+      details: [
+        {
+          id: 'slope-plaza',
+          kind: 'plaza',
+          polygon: [
+            { x: 0.2, y: 0.2 },
+            { x: 0.8, y: 0.2 },
+            { x: 0.8, y: 0.45 },
+            { x: 0.2, y: 0.45 },
+          ],
+        },
+      ],
+      roads: [
+        {
+          id: 'diag-footpath',
+          tier: 'footway',
+          points: [
+            { x: 0.2, y: 0.82 },
+            { x: 0.8, y: 0.18 },
+          ],
+        },
+        {
+          id: 'cross-slope-road',
+          tier: 'residential',
+          points: [
+            { x: 0.15, y: 0.5 },
+            { x: 0.85, y: 0.5 },
+          ],
+        },
+      ],
+      water: [],
+      source: 'overture-pmtiles',
+    };
+
+    const built = buildUnifiedMapMeshes(
+      slopedGrid,
+      city,
+      frame,
+      {
+        mode: 'city',
+        frameSizeId: '25x25',
+        woodFinishId: 'oak',
+        reliefMaterialId: 'pla-ivory',
+        baseThicknessMm: 1.8,
+        maxReliefHeightMm: 14,
+        exaggeration: 1.0,
+        smoothing: 0,
+        resolution: 32,
+        contourLayers: 8,
+        buildingScale: 1.0,
+        plaqueTitle: 'Hill Slope Test',
+        plaqueSubtitle: '',
+        layers: { elevation: true, water: true, greenery: true, roads: true, buildings: true },
+        colorStyle: 'natural',
+        waterCutout: false,
+      },
+      SAMPLE_MAP_PAYLOAD.bounds
+    );
+    try {
+      expect(countGeometryManifoldDefects(built.parksGeometry)).toEqual({
+        open: 0,
+        nonManifold: 0,
+        reversedPairs: 0,
+      });
+      expect(countGeometryManifoldDefects(built.detailsGeometry)).toEqual({
+        open: 0,
+        nonManifold: 0,
+        reversedPairs: 0,
+      });
+      expect(countGeometryManifoldDefects(built.roadsGeometry)).toEqual({
+        open: 0,
+        nonManifold: 0,
+        reversedPairs: 0,
+      });
+
+      // Downhill edge of park (y ≈ 0.82 -> mesh y = (0.5 - 0.82) * 190 ≈ -60.8mm) must conform down near baseMm + 0.35
+      const parkPos = built.parksGeometry.getAttribute('position');
+      let maxDownhillParkZ = -Infinity;
+      let downhillCount = 0;
+      for (let i = 0; i < parkPos.count; i++) {
+        if (parkPos.getY(i) < -55) {
+          downhillCount++;
+          const z = parkPos.getZ(i);
+          if (z > maxDownhillParkZ) maxDownhillParkZ = z;
+        }
+      }
+      expect(downhillCount).toBeGreaterThan(0);
+      expect(maxDownhillParkZ).toBeLessThan(4.0);
+
+      // Roads must be subdivided over the mid-hill bump and sit clearly above the park peak
+      const roadPos = built.roadsGeometry.getAttribute('position');
+      let maxCrestRoadZ = -Infinity;
+      let maxCrestParkZ = -Infinity;
+      for (let i = 0; i < roadPos.count; i++) {
+        if (Math.abs(roadPos.getX(i)) < 8 && Math.abs(roadPos.getY(i)) < 8) {
+          const z = roadPos.getZ(i);
+          if (z > maxCrestRoadZ) maxCrestRoadZ = z;
+        }
+      }
+      for (let i = 0; i < parkPos.count; i++) {
+        if (Math.abs(parkPos.getX(i)) < 8 && Math.abs(parkPos.getY(i)) < 8) {
+          const z = parkPos.getZ(i);
+          if (z > maxCrestParkZ) maxCrestParkZ = z;
+        }
+      }
+      expect(maxDownhillParkZ).toBeLessThan(maxCrestParkZ - 3.0);
+      expect(roadPos.count).toBeGreaterThan(1000);
+      expect(maxCrestRoadZ).toBeGreaterThan(maxCrestParkZ + 0.3);
+    } finally {
+      built.allExportGeometries.forEach((g) => g.dispose());
+    }
+  });
 });
