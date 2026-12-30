@@ -99,13 +99,139 @@ const VALID_OSM_ROOF_SHAPES = new Set<BuildingRoofShape>([
   'onion',
   'conical',
   'saltbox',
+  'skillion',
 ]);
+
+const CARDINAL_DIRECTION_DEG: Record<string, number> = {
+  N: 0,
+  NNE: 22.5,
+  NE: 45,
+  ENE: 67.5,
+  E: 90,
+  ESE: 112.5,
+  SE: 135,
+  SSE: 157.5,
+  S: 180,
+  SSW: 202.5,
+  SW: 225,
+  WSW: 247.5,
+  W: 270,
+  WNW: 292.5,
+  NW: 315,
+  NNW: 337.5,
+};
 
 function parseOsmRoofShape(tags: Record<string, string>): BuildingRoofShape | undefined {
   const raw = tags['roof:shape'];
   if (!raw) return undefined;
   const k = raw.toLowerCase().trim() as BuildingRoofShape;
   return VALID_OSM_ROOF_SHAPES.has(k) ? k : undefined;
+}
+
+function parseOsmRoofHeight(
+  tags: Record<string, string>,
+  heightMeters: number
+): number | undefined {
+  const raw = tags['roof:height'];
+  if (!raw) return undefined;
+  const parsed = parseFloat(raw.replace(/[^0-9.]/g, ''));
+  if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
+  return Math.min(heightMeters, parsed);
+}
+
+function parseOsmRoofDirection(tags: Record<string, string>): number | undefined {
+  const raw = tags['roof:direction'];
+  if (!raw) return undefined;
+  const trimmed = raw.trim().toUpperCase();
+  if (trimmed in CARDINAL_DIRECTION_DEG) {
+    return CARDINAL_DIRECTION_DEG[trimmed];
+  }
+  const parsed = parseFloat(trimmed.replace(/[^0-9.-]/g, ''));
+  if (!Number.isFinite(parsed)) return undefined;
+  return ((parsed % 360) + 360) % 360;
+}
+
+function parseBuildingMinHeight(
+  tags: Record<string, string>,
+  heightMeters: number
+): number | undefined {
+  const raw = tags.min_height ?? tags['building:min_height'];
+  if (raw) {
+    const parsed = parseFloat(raw.replace(/[^0-9.]/g, ''));
+    if (Number.isFinite(parsed) && parsed > 0) {
+      const clamped = Math.min(heightMeters - 0.5, parsed);
+      if (clamped > 0) return clamped;
+    }
+  }
+  const minLevelRaw = tags['building:min_level'];
+  if (minLevelRaw) {
+    const lvls = parseFloat(minLevelRaw);
+    if (Number.isFinite(lvls) && lvls > 0) {
+      const clamped = Math.min(heightMeters - 0.5, lvls * 3.4);
+      if (clamped > 0) return clamped;
+    }
+  }
+  return undefined;
+}
+
+function isBuildingPartTag(tags: Record<string, string>): boolean {
+  return Boolean(tags['building:part'] && tags['building:part'] !== 'no');
+}
+
+function pointInNormalizedPoly(x: number, y: number, poly: NormalizedPoint[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x;
+    const yi = poly[i].y;
+    const xj = poly[j].x;
+    const yj = poly[j].y;
+    const hit = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-12) + xi;
+    if (hit) inside = !inside;
+  }
+  return inside;
+}
+
+/**
+ * Simple 3D Buildings (S3DB) rule: drop parent `building` outlines that enclose 2+ `building:part`s
+ * so giant outer shells (like Eiffel Tower's 125x125m base outline) never bury their 3D parts.
+ */
+export function filterParentBuildingsWithParts(buildings: CityBuilding[]): CityBuilding[] {
+  const partCentroids: NormalizedPoint[] = [];
+  for (const b of buildings) {
+    if (!b.isPart || b.polygon.length < 3) continue;
+    let cx = 0;
+    let cy = 0;
+    for (const p of b.polygon) {
+      cx += p.x;
+      cy += p.y;
+    }
+    partCentroids.push({ x: cx / b.polygon.length, y: cy / b.polygon.length });
+  }
+  if (partCentroids.length < 2) return buildings;
+
+  return buildings.filter((b) => {
+    if (b.isPart || b.polygon.length < 3) return true;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of b.polygon) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    let contained = 0;
+    for (let i = 0; i < partCentroids.length; i++) {
+      const c = partCentroids[i];
+      if (c.x < minX || c.x > maxX || c.y < minY || c.y > maxY) continue;
+      if (pointInNormalizedPoly(c.x, c.y, b.polygon)) {
+        contained++;
+        if (contained >= 2) return false;
+      }
+    }
+    return true;
+  });
 }
 
 function isRailTag(tags: Record<string, string>): boolean {
@@ -436,11 +562,11 @@ function isInsideOrOverlaps(points: NormalizedPoint[]): boolean {
 function parseBuildingHeight(tags: Record<string, string>): number {
   if (tags.height) {
     const parsed = parseFloat(tags.height.replace(/[^0-9.]/g, ''));
-    if (!Number.isNaN(parsed) && parsed > 2) return Math.min(140, parsed);
+    if (!Number.isNaN(parsed) && parsed > 2) return Math.min(900, parsed);
   }
   if (tags['building:levels']) {
     const levels = parseFloat(tags['building:levels']);
-    if (!Number.isNaN(levels) && levels > 0) return Math.min(120, levels * 3.4);
+    if (!Number.isNaN(levels) && levels > 0) return Math.min(900, levels * 3.4);
   }
   const type = tags.building;
   if (type === 'apartments' || type === 'commercial' || type === 'office') return 16;
@@ -702,11 +828,16 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
       if (isBuildingTag(tags) && rawPts.length >= 3 && buildings.length < 7500) {
         const clipped = clipPolygonToUnitSquare(rawPts);
         if (clipped.length >= 3) {
+          const heightMeters = parseBuildingHeight(tags);
           buildings.push({
             id: `b-${el.id}`,
             polygon: clipped,
-            heightMeters: parseBuildingHeight(tags),
+            heightMeters,
+            minHeightMeters: parseBuildingMinHeight(tags, heightMeters),
             roofShape: parseOsmRoofShape(tags),
+            roofHeightMeters: parseOsmRoofHeight(tags, heightMeters),
+            roofDirectionDeg: parseOsmRoofDirection(tags),
+            isPart: isBuildingPartTag(tags) || undefined,
           });
         }
       } else if (
@@ -850,6 +981,11 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
       if (buildings.length >= 7500 || !rel.members || !rel.tags) continue;
       const { outerRings, innerRings } = extractOsmRelRings(rel);
       const heightMeters = parseBuildingHeight(rel.tags);
+      const minHeightMeters = parseBuildingMinHeight(rel.tags, heightMeters);
+      const roofShape = parseOsmRoofShape(rel.tags);
+      const roofHeightMeters = parseOsmRoofHeight(rel.tags, heightMeters);
+      const roofDirectionDeg = parseOsmRoofDirection(rel.tags);
+      const isPart = isBuildingPartTag(rel.tags) || undefined;
       outerRings.forEach((outer, idx) => {
         if (buildings.length < 7500) {
           buildings.push({
@@ -857,6 +993,11 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
             polygon: outer,
             holes: innerRings.length > 0 ? innerRings : undefined,
             heightMeters,
+            minHeightMeters,
+            roofShape,
+            roofHeightMeters,
+            roofDirectionDeg,
+            isPart,
           });
         }
       });
@@ -879,7 +1020,7 @@ async function fetchFromOsmMapApi(bounds: GeoBounds): Promise<CityData | null> {
     if (buildings.length > 0 || roads.length > 0) {
       return {
         bounds: qBounds,
-        buildings,
+        buildings: filterParentBuildingsWithParts(buildings),
         roads,
         bridges,
         water,
@@ -1053,6 +1194,11 @@ export async function fetchMapFeatures(
             });
           } else if (isBldgRel) {
             const heightMeters = parseBuildingHeight(el.tags);
+            const minHeightMeters = parseBuildingMinHeight(el.tags, heightMeters);
+            const roofShape = parseOsmRoofShape(el.tags);
+            const roofHeightMeters = parseOsmRoofHeight(el.tags, heightMeters);
+            const roofDirectionDeg = parseOsmRoofDirection(el.tags);
+            const isPart = isBuildingPartTag(el.tags) || undefined;
             outerRings.forEach((outer, idx) => {
               if (buildings.length < 7500) {
                 buildings.push({
@@ -1060,6 +1206,11 @@ export async function fetchMapFeatures(
                   polygon: outer,
                   holes: innerRings.length > 0 ? innerRings : undefined,
                   heightMeters,
+                  minHeightMeters,
+                  roofShape,
+                  roofHeightMeters,
+                  roofDirectionDeg,
+                  isPart,
                 });
               }
             });
@@ -1091,11 +1242,16 @@ export async function fetchMapFeatures(
         ) {
           const clipped = clipPolygonToUnitSquare(rawPts);
           if (clipped.length >= 3) {
+            const heightMeters = parseBuildingHeight(tags);
             buildings.push({
               id: `b-${el.id}`,
               polygon: clipped,
-              heightMeters: parseBuildingHeight(tags),
+              heightMeters,
+              minHeightMeters: parseBuildingMinHeight(tags, heightMeters),
               roofShape: parseOsmRoofShape(tags),
+              roofHeightMeters: parseOsmRoofHeight(tags, heightMeters),
+              roofDirectionDeg: parseOsmRoofDirection(tags),
+              isPart: isBuildingPartTag(tags) || undefined,
             });
           }
         } else if (
@@ -1208,7 +1364,7 @@ export async function fetchMapFeatures(
       if (hasAny) {
         const result: CityData = {
           bounds: qBounds,
-          buildings,
+          buildings: filterParentBuildingsWithParts(buildings),
           roads,
           bridges,
           water,
